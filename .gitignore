@@ -1,0 +1,9 @@
+# ビルド結果（Releasesに置く）と、npm配布物そのもの
+pdf-redact.html
+vendor/
+node_modules/
+mupdf-*.tgz
+
+# テスト生成物
+test/work/
+__pycache__/

@@ -1,0 +1,9 @@
+{
+  "name": "pdf-redact-html",
+  "private": true,
+  "version": "1.0.0",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "scripts": { "build": "node build.mjs", "test": "node test/run.mjs" },
+  "devDependencies": { "esbuild": "^0.25.0", "playwright-core": "^1.55.0" }
+}

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""テスト用サンプルPDFを生成する。要 PyMuPDF と Pillow（CCITT生成用）。
+
+スキャン模擬は、600x800ptのページ全面を600x800ピクセルの画像1枚で埋める。
+上下に開示部分の文字状パターン、中央（x=145..460, y=335..400）に
+不開示部分の市松模様を置く。テストでは x=100..500, y=300..430 を黒塗りする。
+"""
+import io
+import os
+import sys
+
+import pymupdf as fitz
+from PIL import Image
+
+SECRET_A = "秘密情報A: 個人の氏名と住所"
+SECRET_B = "秘密情報B: 連絡先電話番号"
+PUBLIC_1 = "公開してよい情報: 会議の開催日時"
+PUBLIC_2 = "公開してよい情報: 担当部署"
+out = sys.argv[1] if len(sys.argv) > 1 else "."
+os.makedirs(out, exist_ok=True)
+
+# --- 通常の文字PDF（既存の回帰テスト用） ---
+doc = fitz.open()
+p = doc.new_page(width=595, height=842)
+p.insert_text((72, 100), PUBLIC_1, fontname="japan")
+p.insert_text((72, 160), SECRET_A, fontname="japan")
+p.insert_text((72, 220), SECRET_B, fontname="japan")
+w, h = 200, 120
+pix = fitz.Pixmap(fitz.csRGB, w, h, bytes((200, 30, 30)) * (w * h), False)
+p.insert_image(fitz.Rect(50, 300, 250, 420), pixmap=pix)
+p.insert_text((72, 480), PUBLIC_2, fontname="japan")
+p = doc.new_page(width=595, height=842)
+p.insert_text((72, 100), "ページ2 の公開情報", fontname="japan")
+p.insert_text((72, 160), SECRET_A, fontname="japan")
+p = doc.new_page(width=595, height=842)
+p.insert_text((72, 100), "ページ3 の公開情報", fontname="japan")
+doc.save(os.path.join(out, "sample.pdf")); doc.close()
+
+doc = fitz.open(); p = doc.new_page(width=595, height=842)
+p.insert_text((72, 100), SECRET_A, fontname="japan")
+doc.save(os.path.join(out, "password.pdf"),
+         encryption=fitz.PDF_ENCRYPT_AES_256,
+         user_pw="testpass", owner_pw="ownerpass"); doc.close()
+
+with open(os.path.join(out, "broken.pdf"), "wb") as f:
+    f.write(b"this is not a pdf file at all %%%%")
+
+# --- スキャン模擬画像 ---
+W, H = 600, 800
+
+def scan_rgb():
+    data = bytearray(bytes((255, 255, 255)) * (W * H))
+    def rect(x0, y0, x1, y1, color):
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                i = (y * W + x) * 3
+                data[i:i + 3] = bytes(color)
+    # 開示部分: 文字の行に見立てた青・緑の短い棒
+    for y in range(90, 171, 24):
+        for x in range(80, 500, 36):
+            rect(x, y, min(x + 24, 520), y + 10, (0, 70, 180))
+    for y in range(560, 641, 24):
+        for x in range(80, 500, 36):
+            rect(x, y, min(x + 24, 520), y + 10, (0, 140, 70))
+    # 不開示部分: ここにしか無いマゼンタ／シアンの市松
+    for y in range(335, 400, 13):
+        for x in range(145, 460, 15):
+            color = (255, 0, 255) if (x // 15 + y // 13) % 2 == 0 else (0, 220, 255)
+            rect(x, y, min(x + 15, 460), min(y + 13, 400), color)
+    return fitz.Pixmap(fitz.csRGB, W, H, bytes(data), False)
+
+def scan_gray_bytes():
+    data = bytearray([255]) * (W * H)
+    def rect(x0, y0, x1, y1):
+        for y in range(y0, y1):
+            data[y * W + x0:y * W + x1] = bytes([0]) * (x1 - x0)
+    for y in list(range(90, 171, 24)) + list(range(560, 641, 24)):
+        for x in range(80, 500, 36):
+            rect(x, y, min(x + 24, 520), y + 10)
+    for y in range(335, 400, 13):
+        for x in range(145, 460, 15):
+            if (x // 15 + y // 13) % 2 == 0:
+                rect(x, y, min(x + 15, 460), min(y + 13, 400))
+    return bytes(data)
+
+scan = scan_rgb()
+
+def add_ocr(p):
+    # OCRの不可視文字層（render_mode=3）
+    p.insert_text((80, 210), "PUBLIC OCR TOP", fontsize=24, render_mode=3)
+    p.insert_text((145, 380), "SECRET OCR TEXT", fontsize=24, render_mode=3)
+    p.insert_text((80, 680), "PUBLIC OCR BOTTOM", fontsize=24, render_mode=3)
+
+def save_scan(name, insert, ocr=False, rotation=0):
+    d = fitz.open()
+    p = d.new_page(width=W, height=H)
+    insert(d, p)
+    if ocr:
+        add_ocr(p)
+    if rotation:
+        p.set_rotation(rotation)
+    d.save(os.path.join(out, name), deflate=True)
+    d.close()
+
+# 可逆RGB＋不可視OCR文字層
+save_scan("scan.pdf", lambda d, p: p.insert_image(p.rect, pixmap=scan), ocr=True)
+# JPEG圧縮（DCTDecode）
+save_scan("scan-jpeg.pdf",
+          lambda d, p: p.insert_image(p.rect, stream=scan.tobytes("jpeg", jpg_quality=92)))
+# ページ自体が90度回転＋不可視OCR文字層
+save_scan("scan-rotated.pdf", lambda d, p: p.insert_image(p.rect, pixmap=scan),
+          ocr=True, rotation=90)
+# クリッピングで中央以降が見えていない画像
+def clipped(d, p):
+    p.insert_image(p.rect, pixmap=scan)
+    # PDF座標（左下原点）で上端250ptだけを表示する
+    d.update_stream(p.get_contents()[0],
+                    b"q 0 550 600 250 re W n 600 0 0 800 0 0 cm /fzImg0 Do Q")
+save_scan("scan-clipped.pdf", clipped)
+# 表示オフのレイヤー（OCG）にある画像
+def invisible(d, p):
+    oc = d.add_ocg("hidden", on=False)
+    p.insert_image(p.rect, pixmap=scan, oc=oc)
+    p.insert_text((72, 100), "VISIBLE")
+save_scan("scan-invisible.pdf", invisible)
+
+# 白黒CCITT Group 4（CCITTFaxDecode）。PillowでG4符号化し、
+# TIFFのストリップをそのままPDFの画像ストリームにする。
+doc = fitz.open(); p = doc.new_page(width=W, height=H)
+gray = scan_gray_bytes()
+xref = p.insert_image(p.rect, pixmap=fitz.Pixmap(fitz.csGRAY, W, H, gray, False))
+buf = io.BytesIO()
+Image.frombytes("L", (W, H), gray).convert("1").save(
+    buf, format="TIFF", compression="group4")
+tiff = buf.getvalue()
+tags = Image.open(io.BytesIO(tiff)).tag_v2
+offset, length = tags[273][0], tags[279][0]
+stream = tiff[offset:offset + length]
+doc.update_stream(xref, stream, compress=0)
+doc.update_object(xref, f"""<< /Type /XObject /Subtype /Image
+/Width {W} /Height {H} /BitsPerComponent 1 /ColorSpace /DeviceGray
+/Filter /CCITTFaxDecode
+/DecodeParms << /K -1 /Columns {W} /Rows {H} /BlackIs1 true >>
+/Length {len(stream)} >>""")
+doc.save(os.path.join(out, "scan-ccitt.pdf")); doc.close()
+
+# 画像自体が90度回転して配置されている
+doc = fitz.open(); p = doc.new_page(width=H, height=W)
+p.insert_image(p.rect, pixmap=scan, rotate=90, keep_proportion=False)
+doc.save(os.path.join(out, "image-rotated.pdf"), deflate=True); doc.close()
+
+# 同じ画像XObjectを2か所に配置（片方だけ黒塗りする）
+doc = fitz.open(); p = doc.new_page(width=W, height=H)
+xref = p.insert_image(fitz.Rect(0, 0, 300, 400), pixmap=scan)
+p.insert_image(fitz.Rect(300, 400, 600, 800), xref=xref)
+doc.save(os.path.join(out, "shared-image.pdf"), deflate=True); doc.close()
+
+# --- メタデータ満載（保存時に消えることの確認用） ---
+# 目印はすべて SECRET-META- で始まる。しおりとリンクは残るのが正しい。
+doc = fitz.open(); p = doc.new_page(width=595, height=842)
+p.insert_text((72, 100), PUBLIC_1, fontname="japan")
+p.insert_text((72, 160), SECRET_A, fontname="japan")
+p.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(72, 200, 220, 220),
+               "uri": "https://example.com/public"})
+annot = p.add_text_annot((72, 260), "SECRET-META-COMMENT")
+annot.set_info(title="SECRET-META-ANNOT-AUTHOR",
+               subject="SECRET-META-ANNOT-SUBJECT")
+annot.update()
+doc.set_toc([[1, "公開のしおり", 1]])
+doc.set_metadata({"title": "SECRET-META-TITLE", "author": "SECRET-META-AUTHOR",
+                  "subject": "SECRET-META-SUBJECT", "keywords": "SECRET-META-KEYWORDS",
+                  "creator": "SECRET-META-CREATOR", "producer": "SECRET-META-PRODUCER",
+                  "creationDate": "D:20200101000000", "modDate": "D:20200102000000",
+                  "trapped": "True"})
+doc.set_xml_metadata("<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+                     "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+                     "<rdf:Description rdf:about='' "
+                     "xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+                     "<dc:title>SECRET-META-XMP</dc:title>"
+                     "</rdf:Description></rdf:RDF></x:xmpmeta>")
+doc.embfile_add("secret.txt", b"SECRET-META-ATTACHMENT",
+                desc="SECRET-META-ATTACH-DESC")
+catalog = doc.pdf_catalog()
+info = int(doc.xref_get_key(-1, "Info")[1].split()[0])
+doc.xref_set_key(info, "CustomSecret", "(SECRET-META-CUSTOM)")
+doc.xref_set_key(catalog, "PieceInfo",
+                 "<< /App << /Private (SECRET-META-PIECEINFO) >> >>")
+doc.xref_set_key(catalog, "StructTreeRoot",
+                 "<< /Type /StructTreeRoot /K << /ActualText (SECRET-META-ACTUALTEXT) >> >>")
+doc.xref_set_key(catalog, "OpenAction",
+                 "<< /S /JavaScript /JS (SECRET-META-OPENJS) >>")
+doc.xref_set_key(catalog, "AA",
+                 "<< /WC << /S /JavaScript /JS (SECRET-META-DOCAA) >> >>")
+doc.xref_set_key(catalog, "Names/JavaScript",
+                 "<< /Names [(x) << /S /JavaScript /JS (SECRET-META-NAMEJS) >>] >>")
+doc.xref_set_key(catalog, "AcroForm",
+                 "<< /Fields [] /XFA (SECRET-META-XFA) /SigFlags 3 >>")
+# ページのサムネイル・更新日時・ページID・自動実行
+thumb = doc.get_new_xref()
+doc.update_object(thumb, "<< /Type /XObject /Subtype /Image /Width 1 "
+                          "/Height 1 /BitsPerComponent 8 "
+                          "/ColorSpace /DeviceRGB /Length 3 >>")
+doc.update_stream(thumb, b"\xff\x00\xff")
+doc.xref_set_key(p.xref, "Thumb", f"{thumb} 0 R")
+doc.xref_set_key(p.xref, "LastModified", "(SECRET-META-PAGEDATE)")
+doc.xref_set_key(p.xref, "ID", "(SECRET-META-PAGEID)")
+doc.xref_set_key(p.xref, "AA",
+                 "<< /O << /S /JavaScript /JS (SECRET-META-PAGEAA) >> >>")
+# 文書ID（目印の16進）
+marker_id = b"SECRET-META-DOCID!".hex().upper()
+doc.xref_set_key(-1, "ID", f"[<{marker_id}><{marker_id}>]")
+doc.save(os.path.join(out, "metadata.pdf")); doc.close()
+
+print("samples done")

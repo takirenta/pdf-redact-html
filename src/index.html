@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>PDF黒塗りツール</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font-family: "Yu Gothic UI", "Hiragino Sans", sans-serif;
+         display: flex; flex-direction: column; background: #f2f2f2; color: #222; }
+  body.dropping { outline: 4px dashed #2563eb; outline-offset: -4px; }
+  header, footer { display: flex; align-items: center; gap: 8px;
+                   padding: 8px 12px; flex-wrap: wrap; }
+  button { font: inherit; padding: 6px 18px; border: 1px solid #999;
+           border-radius: 6px; background: #fff; cursor: pointer; }
+  button:hover { background: #e8e8e8; }
+  #save { background: #222; color: #fff; border-color: #222; }
+  .hint { color: #555; font-size: 13px; margin-left: 8px; }
+  #status { color: #2563eb; font-size: 13px; }
+  #count { font-size: 13px; color: #555; }
+  #stage-wrap { flex: 1; min-height: 0; background: #404040;
+                display: flex; align-items: center; justify-content: center;
+                overflow: hidden; }
+  #stage { position: relative; background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,.5);
+           cursor: crosshair; touch-action: none; user-select: none; }
+  #page-img { position: absolute; inset: 0; width: 100%; height: 100%;
+              pointer-events: none; }
+  #overlay { position: absolute; inset: 0; }
+  .rect { position: absolute; background: #000; }
+  .rect.selected { outline: 3px solid red; }
+  .draft { position: absolute; border: 2px solid red;
+           background: rgba(128,128,128,.5); }
+  #empty { color: #ddd; text-align: center; line-height: 2; }
+  #page-label { min-width: 8em; }
+  .license { font-size: 11px; color: #777; margin-left: auto; }
+  .license pre { max-height: 40vh; overflow: auto; white-space: pre-wrap;
+                 background: #fff; border: 1px solid #ccc; padding: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <button id="open">PDFを開く</button>
+  <button id="save">保存</button>
+  <input id="file" type="file" accept=".pdf,application/pdf" hidden>
+  <span class="hint">ドラッグで黒塗り範囲を指定 / クリックで選択して Delete で削除 / ダブルクリックでも削除</span>
+  <span id="count"></span>
+  <span id="status">起動中…</span>
+</header>
+<div id="stage-wrap">
+  <div id="empty">「PDFを開く」を押すか、PDFファイルをここへドラッグ＆ドロップしてください。<br>
+  ファイルはこのパソコンの中だけで処理され、どこにも送信されません。<br>
+  紙をスキャンしたPDFも使えます。指定した範囲の画像ピクセルと文字を削除し、範囲外は残します。<br>
+  保存時は、作成者名などのメタデータや添付ファイルもできるだけ削除します。</div>
+  <div id="stage" style="display:none">
+    <img id="page-img" alt="">
+    <div id="overlay"></div>
+  </div>
+</div>
+<footer>
+  <button id="prev">前のページ</button>
+  <button id="next">次のページ</button>
+  <span id="page-label"></span>
+  <details class="license">
+    <summary>MuPDF.js <!--MUPDF_VERSION--> を含む / GNU AGPL v3 以降</summary>
+    <p>このファイルは Artifex Software, Inc. の MuPDF（MuPDF.js <!--MUPDF_VERSION-->、
+    WebAssembly版）を含み、全体が GNU Affero General Public License
+    version 3 以降の条件で配布されます。無保証です。
+    MuPDF のソースコードは https://cgit.ghostscript.com/mupdf.git/
+    から、同梱した配布物は npm パッケージ mupdf@<!--MUPDF_VERSION-->
+    から入手できます。このツールの対応ソース（src/、build.mjs、test/）は
+    https://github.com/takirenta/pdf-redact-html にあります。</p>
+    <pre><!--AGPL_TEXT--></pre>
+  </details>
+</footer>
+<script>
+"use strict";
+// MuPDF WebAssembly 本体（base64）。外部ファイルは読み込まない。
+(function () {
+  var b64 = "/*__WASM_BASE64__*/";
+  var bin = atob(b64);
+  var bytes = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  globalThis["$libmupdf_wasm_Module"] = { wasmBinary: bytes };
+})();
+</script>
+<script type="module">
+/*__APP_JS__*/
+</script>
+</body>
+</html>
