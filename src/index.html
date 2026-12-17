@@ -20,6 +20,15 @@
   .hint { color: #555; font-size: 13px; margin-left: 8px; }
   #status { color: #2563eb; font-size: 13px; }
   #count { font-size: 13px; color: #555; }
+  #angle-wrap { font-size: 13px; color: #555; display: inline-flex;
+                align-items: center; gap: 4px; }
+  #angle-wrap:has(#angle:disabled) { opacity: .45; }
+  #angle { width: 110px; }
+  #angle-val { min-width: 3.4em; display: inline-block; }
+  /* 画像配置の警告（ページ外への はみ出し）。hiddenで非表示 */
+  #warn { background: #fff4d6; color: #5c4300; font-size: 13px;
+          line-height: 1.5; padding: 6px 12px; white-space: pre-line;
+          border-bottom: 1px solid #e6c877; }
   #stage-wrap { flex: 1; min-height: 0; background: #404040;
                 display: flex; align-items: center; justify-content: center;
                 overflow: hidden; }
@@ -44,10 +53,12 @@
   <button id="open">PDFを開く</button>
   <button id="save">保存</button>
   <input id="file" type="file" accept=".pdf,application/pdf" hidden>
+  <label id="angle-wrap">角度 <input id="angle" type="range" min="-10" max="10" step="0.1" value="0" disabled><span id="angle-val">0.0°</span></label>
   <span class="hint">ドラッグで黒塗り範囲を指定 / クリックで選択して Delete で削除 / ダブルクリックでも削除</span>
   <span id="count"></span>
   <span id="status">起動中…</span>
 </header>
+<div id="warn" hidden></div>
 <div id="stage-wrap">
   <div id="empty">「PDFを開く」を押すか、PDFファイルをここへドラッグ＆ドロップしてください。<br>
   ファイルはこのパソコンの中だけで処理され、どこにも送信されません。<br>
@@ -70,7 +81,7 @@
     MuPDF のソースコードは https://cgit.ghostscript.com/mupdf.git/
     から、同梱した配布物は npm パッケージ mupdf@<!--MUPDF_VERSION-->
     から入手できます。このツールの対応ソース（src/、build.mjs、test/）は
-    https://github.com/takirenta/pdf-redact-html にあります。</p>
+    配布元に同梱しています。</p>
     <pre><!--AGPL_TEXT--></pre>
   </details>
 </footer>

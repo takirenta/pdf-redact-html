@@ -118,10 +118,44 @@ await download.saveAs(`${work}/redacted-download.pdf`);
 check("ダウンロード経路でもPDFが出る",
   readFileSync(`${work}/redacted-download.pdf`).subarray(0, 5).toString() === "%PDF-");
 
+// --- 画像配置の警告（斜め配置・ページ外はみ出し） ---
+const warnState = () => page.evaluate(() => {
+  const w = document.getElementById("warn");
+  return {
+    hidden: w.hidden,
+    visible: w.getBoundingClientRect().height > 0,
+    text: w.textContent.replace(/\n/g, " / "),
+  };
+});
+const openPdf = async (name) => {
+  await page.setInputFiles("#file", `${work}/${name}.pdf`);
+  await page.waitForFunction((n) => document.title.includes(n + ".pdf")
+    && window.__redactTest.state().loaded, name);
+};
+await openPdf("scan-skewed");
+const warnSkew = await warnState();
+check("scan-skewed: 警告バーが表示される", !warnSkew.hidden && warnSkew.visible);
+check("scan-skewed: 警告に「ページの外」と「Acrobat」を含む",
+  warnSkew.text.includes("ページの外") && warnSkew.text.includes("Acrobat"),
+  warnSkew.text);
+await page.screenshot({ path: `${work}/warn-skewed.png` });
+await openPdf("scan");
+const warnScan = await warnState();
+check("scan: 警告は出ない", warnScan.hidden && !warnScan.visible, warnScan.text);
+await openPdf("image-rotated");
+const warnRot = await warnState();
+check("image-rotated: 90度回転の画像では警告が出ない",
+  warnRot.hidden && !warnRot.visible, warnRot.text);
+await openPdf("scan-rotated");
+const warnPageRot = await warnState();
+check("scan-rotated: ページ90度回転でも警告が出ない",
+  warnPageRot.hidden && !warnPageRot.visible, warnPageRot.text);
+
 // スキャン模擬ほか。すべて実際のUIで開き、マウスドラッグで指定して保存する。
 // 矩形は画面表示上のPDF座標（回転ページでは回転後の見た目の座標）。
 const cases = [
   ["scan", [100, 300, 500, 430]],            // 1ページ=画像1枚＋不可視OCR
+  ["scan-skewed", [100, 300, 500, 430]],     // 画像が3度斜め＋ページ外はみ出し
   ["scan-jpeg", [100, 300, 500, 430]],       // JPEG圧縮
   ["scan-ccitt", [100, 300, 500, 430]],      // 白黒CCITT Group 4
   ["scan-rotated", [370, 100, 500, 500]],    // ページ90度回転＋OCR
@@ -133,9 +167,7 @@ const cases = [
 ];
 const caseHashes = new Map(cases.map(([n]) => [n, hash(`${work}/${n}.pdf`)]));
 for (const [name, rect] of cases) {
-  await page.setInputFiles("#file", `${work}/${name}.pdf`);
-  await page.waitForFunction((n) => document.title.includes(n + ".pdf")
-    && window.__redactTest.state().loaded, name);
+  await openPdf(name);
   await dragPdfRect(rect);
   check(`${name}: UIで矩形指定`, (await state()).rects.length === 1);
   await installSavePicker();
@@ -146,6 +178,45 @@ for (const [name, rect] of cases) {
   check(`${name}: 元ファイル不変`, hash(`${work}/${name}.pdf`) === caseHashes.get(name));
 }
 
+
+// --- 角度つきの黒塗り（scan-tilted） ---
+// サンプル: 画像の中に、画面で時計回りに +2.5 度傾いたマゼンタの帯。
+//   中心 (300,380)、中心線 y = 380 + (x-300)*tan(2.5度)、x=150..450、半厚30px。
+// 黒塗り: 帯に重ねた 300x30 の矩形 (x=150..450, y=365..395) を 2.5 度回す。
+//   回転後の四隅は (450.51,371.56) (449.20,401.53) (149.49,388.44) (150.80,358.47)、
+//   外接矩形は x=149.49..450.51, y=358.47..401.53。
+await openPdf("scan-tilted");
+await dragPdfRect([150, 365, 450, 395]);
+check("scan-tilted: UIで矩形指定", (await state()).rects[0][1].length === 1);
+await clickPdf(300, 380); // 矩形の中心をクリックして選択
+const angleUi = await page.evaluate(() => {
+  const el = document.getElementById("angle");
+  const disabledBefore = el.disabled;
+  el.value = "2.5";
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  return {
+    disabledBefore, value: el.value,
+    label: document.getElementById("angle-val").textContent,
+    count: document.getElementById("count").textContent,
+  };
+});
+const tiltedRect = (await state()).rects[0][1][0];
+check("scan-tilted: 選択すると角度スライダーが有効", !angleUi.disabledBefore);
+check("scan-tilted: #angle=2.5 で矩形の角度が2.5になる",
+  tiltedRect[4] === 2.5, JSON.stringify(tiltedRect));
+check("scan-tilted: カウント表示に角度が出る",
+  angleUi.count.includes("2.5"), angleUi.count);
+await installSavePicker();
+await page.click("#save");
+await page.waitForFunction(() => window.__saved);
+const tiltedSaved = await page.evaluate(() => window.__saved);
+writeFileSync(`${work}/scan-tilted-redacted.pdf`, Buffer.from(tiltedSaved.bytes));
+// 新しく引く矩形は最後に使った角度を引き継ぐ
+await dragPdfRect([120, 600, 240, 640]);
+const inherited = (await state()).rects[0][1][1];
+check("scan-tilted: 新規の矩形が角度を引き継ぐ",
+  inherited && inherited[4] === 2.5, JSON.stringify(inherited));
+await clickPdf(180, 620, { clickCount: 2 }); // 後片付け
 
 // --- File System Access API の経路 ---
 // OSのダイアログ自体はヘッドレスで開けないので、APIが file:// で

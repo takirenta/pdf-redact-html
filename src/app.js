@@ -22,7 +22,8 @@ const els = {
   prev: $("prev"), next: $("next"), pageLabel: $("page-label"),
   status: $("status"), stageWrap: $("stage-wrap"), stage: $("stage"),
   img: $("page-img"), overlay: $("overlay"), empty: $("empty"),
-  count: $("count"),
+  count: $("count"), warn: $("warn"),
+  angle: $("angle"), angleVal: $("angle-val"),
 };
 
 let doc = null;            // 表示用ドキュメント（変更しない）
@@ -30,12 +31,14 @@ let originalBytes = null;  // 元PDFのバイト列（保存時はこれを開�
 let originalName = "";
 let originalHandle = null; // 元PDFのFileSystemFileHandle（保存先の既定に使う）
 let pageIndex = 0;
-let redactions = new Map(); // pageIndex -> [[x0,y0,x1,y1], ...] PDF座標
+let redactions = new Map(); // pageIndex -> [[x0,y0,x1,y1,angle], ...] PDF座標
 let scale = 1;              // 表示px / PDF pt
 let bounds = [0, 0, 0, 0];  // 表示中ページの境界（PDF座標）
 let selected = -1;          // 選択中の矩形index（表示中ページ）
+let lastAngle = 0;          // 角度スライダーの値（度）。新規の矩形が引き継ぐ
 let imageUrl = null;
 let busy = false;
+let placementCache = new Map(); // pageIndex -> {outside}
 
 function setStatus(text) { els.status.textContent = text || ""; }
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -78,9 +81,69 @@ async function loadFile(file, handle = null) {
     doc = d; originalBytes = bytes; originalName = file.name || "document.pdf";
     originalHandle = handle;
     pageIndex = 0; redactions = new Map(); selected = -1;
+    placementCache = new Map(); lastAngle = 0;
     document.title = "PDF黒塗りツール - " + originalName;
     drawPage();
   } finally { busy = false; setStatus(""); }
+}
+
+// ---------- 画像配置の検査 ----------
+//
+// スキャンPDFでは、ページ全面の画像がページの外へはみ出していることがある。
+// はみ出した部分は画面にも映らず、黒塗りもできないので、
+// ページを開いたときに警告を出す。斜めに置いてあるだけなら警告しない。
+//
+// 画像の配置行列（CTM）は MuPDF の Device コールバックで取れる。
+// ctm は [a,b,c,d,e,f] で、page.getBounds() や黒塗り矩形と同じ y-down の
+// 座標系。検査はページごとに一度だけ行い、結果をキャッシュする。
+
+const OUTSIDE_TOL = 0.5; // pt。ページ外とみなすはみ出し量
+
+function imageCtmList(page) {
+  const list = [];
+  const dev = new mupdf.Device({
+    fillImage(image, ctm) { list.push([...ctm]); },
+    fillImageMask(image, ctm) { list.push([...ctm]); },
+  });
+  try { page.run(dev, mupdf.Matrix.identity); }
+  finally { try { dev.close(); } finally { dev.destroy(); } }
+  return list;
+}
+
+function inspectPlacement(page, pb) {
+  let outside = false;
+  for (const [a, b, c, d, e, f] of imageCtmList(page)) {
+    // 画像の四隅をページ座標に写して外接矩形を取る
+    const xs = [e, a + e, c + e, a + c + e];
+    const ys = [f, b + f, d + f, b + d + f];
+    if (Math.min(...xs) < pb[0] - OUTSIDE_TOL ||
+        Math.max(...xs) > pb[2] + OUTSIDE_TOL ||
+        Math.min(...ys) < pb[1] - OUTSIDE_TOL ||
+        Math.max(...ys) > pb[3] + OUTSIDE_TOL) outside = true;
+  }
+  return { outside };
+}
+
+function imagePlacement(index, page, b) {
+  if (placementCache.has(index)) return placementCache.get(index);
+  let info;
+  // 検査に失敗したページは黙って見逃す（読み込みは止めない）
+  try { info = inspectPlacement(page, b); }
+  catch (e) { info = { outside: false }; }
+  placementCache.set(index, info);
+  return info;
+}
+
+function drawWarn(info) {
+  if (!(info && info.outside)) {
+    els.warn.textContent = "";
+    els.warn.hidden = true;
+    return;
+  }
+  els.warn.textContent = "⚠ 画像がページの外にはみ出しています。" +
+    "見えない部分は黒塗りできません。" +
+    "Acrobatなどで真っ直ぐに補正してから使うのがおすすめです。";
+  els.warn.hidden = false;
 }
 
 // ---------- ページ表示 ----------
@@ -91,11 +154,14 @@ function drawPage() {
     els.empty.style.display = ""; els.stage.style.display = "none";
     els.pageLabel.textContent = "PDFを開いてください";
     els.count.textContent = "";
+    drawWarn(null);
     return;
   }
   const page = doc.loadPage(pageIndex);
   try {
     bounds = page.getBounds();
+    // 警告バーの分だけステージの高さが変わるので、scale を出す前に反映する
+    drawWarn(imagePlacement(pageIndex, page, bounds));
     const pw = bounds[2] - bounds[0], ph = bounds[3] - bounds[1];
     const cw = Math.max(els.stageWrap.clientWidth - 16, 100);
     const ch = Math.max(els.stageWrap.clientHeight - 16, 100);
@@ -127,10 +193,27 @@ function drawRects() {
     d.style.top = ((r[1] - bounds[1]) * scale) + "px";
     d.style.width = ((r[2] - r[0]) * scale) + "px";
     d.style.height = ((r[3] - r[1]) * scale) + "px";
+    // 回転は表示だけ。left/top/width/height は回転前の矩形。
+    // transform-origin は既定の中央なので、中心まわりに回る。
+    if (r[4]) d.style.transform = `rotate(${r[4]}deg)`;
     els.overlay.appendChild(d);
   });
+  syncAngleUI(rects);
   const n = totalRects();
-  els.count.textContent = n ? `黒塗り ${n} か所` : "";
+  const sel = selected >= 0 ? rects[selected] : null;
+  els.count.textContent = !n ? ""
+    : sel ? `黒塗り ${n} か所（選択中 ${(sel[4] || 0).toFixed(1)}°）`
+    : `黒塗り ${n} か所`;
+}
+
+// 角度スライダーは、矩形を選んでいるときだけ有効。
+// 未選択のときは最後に使った角度を表示する。
+function syncAngleUI(rects) {
+  const r = selected >= 0 ? rects[selected] : null;
+  const deg = r ? (r[4] || 0) : lastAngle;
+  els.angle.disabled = !r;
+  els.angle.value = String(deg);
+  els.angleVal.textContent = deg.toFixed(1) + "°";
 }
 
 function prevPage() { if (doc && pageIndex > 0) { pageIndex--; drawPage(); } }
@@ -150,11 +233,18 @@ function stagePos(e) {
 
 function rectAt(x, y) {
   const rects = redactions.get(pageIndex) || [];
+  const px = bounds[0] + x / scale, py = bounds[1] + y / scale;
   for (let i = rects.length - 1; i >= 0; i--) {
     const r = rects[i];
-    const px = bounds[0] + x / scale, py = bounds[1] + y / scale;
-    if (px >= r[0] - 2 / scale && px <= r[2] + 2 / scale &&
-        py >= r[1] - 2 / scale && py <= r[3] + 2 / scale) return i;
+    // クリック点を矩形の中心まわりに -angle 回転してから、
+    // 軸平行の範囲で判定する。
+    const cx = (r[0] + r[2]) / 2, cy = (r[1] + r[3]) / 2;
+    const t = -(r[4] || 0) * Math.PI / 180;
+    const dx = px - cx, dy = py - cy;
+    const qx = cx + dx * Math.cos(t) - dy * Math.sin(t);
+    const qy = cy + dx * Math.sin(t) + dy * Math.cos(t);
+    if (qx >= r[0] - 2 / scale && qx <= r[2] + 2 / scale &&
+        qy >= r[1] - 2 / scale && qy <= r[3] + 2 / scale) return i;
   }
   return -1;
 }
@@ -218,6 +308,7 @@ els.stage.addEventListener("pointerup", (e) => {
     Math.max(bounds[1] + y0 / scale, bounds[1]),
     Math.min(bounds[0] + x1 / scale, bounds[2]),
     Math.min(bounds[1] + y1 / scale, bounds[3]),
+    lastAngle,
   ];
   if (r[2] <= r[0] || r[3] <= r[1]) return;
   if (!redactions.has(pageIndex)) redactions.set(pageIndex, []);
@@ -230,6 +321,14 @@ els.stage.addEventListener("dblclick", (e) => {
   if (!doc) return;
   const [x, y] = stagePos(e);
   deleteRect(rectAt(x, y));
+});
+
+els.angle.addEventListener("input", () => {
+  const deg = Number(els.angle.value) || 0;
+  lastAngle = deg;
+  const rects = redactions.get(pageIndex) || [];
+  if (selected >= 0 && rects[selected]) rects[selected][4] = deg;
+  drawRects();
 });
 
 // ---------- 保存 ----------
@@ -349,6 +448,51 @@ function scrubMetadata(out) {
   }
 }
 
+// 回転した矩形を、細い軸平行の矩形（スラブ）の列に分解する。
+// MuPDF は黒塗りを軸平行の矩形として処理し、QuadPoints は使わないので、
+// 回転したままの注釈では狙った形にならない。ページ座標の y 方向に
+// 1pt 以下の帯に切り、帯ごとに回転矩形が含む x 範囲を出して覆う。
+// x 範囲は帯の中にある多角形（辺と帯の交点、帯に含まれる頂点）の
+// x の最小・最大なので、回転矩形を必ず覆う（外には少し広めに出る）。
+function rotatedSlabs(r) {
+  const [x0, y0, x1, y1] = r;
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  const t = (r[4] || 0) * Math.PI / 180;
+  const cos = Math.cos(t), sin = Math.sin(t);
+  // 四隅を中心まわりに回転（画面上で時計回りが正、y-down のページ座標）
+  const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => {
+    const dx = x - cx, dy = y - cy;
+    return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
+  });
+  const ymin = Math.min(...corners.map((c) => c[1]));
+  const ymax = Math.max(...corners.map((c) => c[1]));
+  const n = Math.min(64, Math.max(1, Math.ceil(ymax - ymin)));
+  const slabs = [];
+  for (let i = 0; i < n; i++) {
+    const ya = ymin + (ymax - ymin) * i / n;
+    const yb = ymin + (ymax - ymin) * (i + 1) / n;
+    const xs = [];
+    for (const [x, y] of corners)
+      if (y >= ya - 1e-9 && y <= yb + 1e-9) xs.push(x);
+    for (let k = 0; k < 4; k++) {
+      const [ax, ay] = corners[k], [bx, by] = corners[(k + 1) % 4];
+      if (Math.abs(by - ay) < 1e-12) continue;
+      for (const yy of [ya, yb]) {
+        const s = (yy - ay) / (by - ay);
+        if (s >= 0 && s <= 1) xs.push(ax + s * (bx - ax));
+      }
+    }
+    if (!xs.length) continue;
+    slabs.push([Math.min(...xs), ya, Math.max(...xs), yb]);
+  }
+  return slabs;
+}
+
+function redactRects(r) {
+  if (Math.abs(r[4] || 0) < 1e-9) return [[r[0], r[1], r[2], r[3]]];
+  return rotatedSlabs(r);
+}
+
 function makeRedactedBytes() {
   // 元のバイト列を開き直して処理する。表示中のドキュメントも
   // 元ファイルも変更されない。
@@ -359,10 +503,12 @@ function makeRedactedBytes() {
       const page = out.loadPage(idx);
       try {
         for (const r of rects) {
-          const a = page.createAnnotation("Redact");
-          a.setRect(r);
-          a.update();
-          a.destroy();
+          for (const s of redactRects(r)) {
+            const a = page.createAnnotation("Redact");
+            a.setRect(s);
+            a.update();
+            a.destroy();
+          }
         }
         // 黒箱あり／画像は覆われたピクセルだけ消去／線画は覆われたもの／文字削除
         page.applyRedactions(true,

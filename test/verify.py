@@ -4,6 +4,7 @@
 ページの見た目だけでなく、埋め込み画像（XObject）そのものを抽出し、
 黒塗り範囲内の元ピクセルが残っていないことをピクセル単位で確認する。
 使い方: verify.py <test/work のパス>"""
+import math
 import os
 import sys
 
@@ -111,6 +112,9 @@ for name, expected in [("scan-jpeg", "DCTDecode"), ("scan-ccitt", "CCITTFaxDecod
     d.close()
 
 check_scan("scan", "スキャン（可逆RGB＋OCR）", ocr=True)
+# 画像が3度斜めのスキャン。MuPDF は黒塗り矩形を画像側へ逆変換した
+# 外接矩形で画素を消すので、指定より少し広めに消える（漏れは出ない）。
+check_scan("scan-skewed", "斜めスキャン（3度）", ocr=True)
 check_scan("scan-jpeg", "スキャン（JPEG）", jpeg=True)
 check_scan("scan-ccitt", "スキャン（CCITT G4）", gray=True)
 check_scan("scan-rotated", "ページ90度回転スキャン", ocr=True)
@@ -120,6 +124,30 @@ check_scan("scan-invisible", "表示オフのレイヤー（範囲内）")
 
 d = fitz.open(os.path.join(work, "scan-rotated-redacted.pdf"))
 check("ページ90度回転スキャン: 回転が保たれる", d[0].rotation == 90)
+d.close()
+
+# --- 角度つきの黒塗り（scan-tilted） ---
+# 帯: 中心 (300,380)、中心線 y = 380 + (x-300)*tan(2.5度)、x=150..450、半厚30px。
+# 黒塗りは 300x30 の矩形 (150,365,450,395) を 2.5 度回転したもの。
+# 外接矩形は x=149.49..450.51, y=358.47..401.53。
+d = fitz.open(os.path.join(work, "scan-tilted-redacted.pdf"))
+images = embedded(d)
+check("傾きスキャン: ページ画像が残る", len(images) == 1)
+if images:
+    px = images[0][1]
+    tan = math.tan(math.radians(2.5))
+    # 回転矩形の内側（帯の中心線上の点）が白
+    inner = [(200, round(380 - 100 * tan)), (300, 380),
+             (400, round(380 + 100 * tan))]
+    check("傾きスキャン: 回転矩形の内側（中心線）が白",
+          all(px(x, y) == (255, 255, 255) for x, y in inner))
+    # 回転矩形の外接矩形の四隅側（回転矩形の外だが帯の中）に
+    # 元のマゼンタが残る = 外接矩形で消していない証拠
+    corners = [(156, 398), (444, 362)]
+    check("傾きスキャン: 外接矩形の四隅側に元のマゼンタが残る",
+          all(px(x, y) == MAGENTA for x, y in corners))
+    check("傾きスキャン: 上下の公開部が残る",
+          px(90, 95) == (0, 70, 180) and px(90, 565) == (0, 140, 70))
 d.close()
 
 # 見た目も確認: 黒箱があり、開示部分は見えている
