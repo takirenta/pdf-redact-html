@@ -112,16 +112,23 @@ function imageCtmList(page) {
 
 function inspectPlacement(page, pb) {
   let outside = false;
+  let reach = 0; // 画像がページ境界から外へ出ている最大量（pt）
   for (const [a, b, c, d, e, f] of imageCtmList(page)) {
     // 画像の四隅をページ座標に写して外接矩形を取る
     const xs = [e, a + e, c + e, a + c + e];
     const ys = [f, b + f, d + f, b + d + f];
-    if (Math.min(...xs) < pb[0] - OUTSIDE_TOL ||
-        Math.max(...xs) > pb[2] + OUTSIDE_TOL ||
-        Math.min(...ys) < pb[1] - OUTSIDE_TOL ||
-        Math.max(...ys) > pb[3] + OUTSIDE_TOL) outside = true;
+    const minX = Math.min(...xs), maxX = Math.max(...xs);
+    const minY = Math.min(...ys), maxY = Math.max(...ys);
+    if (minX < pb[0] - OUTSIDE_TOL ||
+        maxX > pb[2] + OUTSIDE_TOL ||
+        minY < pb[1] - OUTSIDE_TOL ||
+        maxY > pb[3] + OUTSIDE_TOL) {
+      outside = true;
+      reach = Math.max(reach, pb[0] - minX, maxX - pb[2],
+                       pb[1] - minY, maxY - pb[3]);
+    }
   }
-  return { outside };
+  return { outside, reach };
 }
 
 function imagePlacement(index, page, b) {
@@ -583,6 +590,34 @@ function makeRedactedBytes() {
           mupdf.PDFPage.REDACT_IMAGE_PIXELS,
           mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED,
           mupdf.PDFPage.REDACT_TEXT_REMOVE);
+      } finally { page.destroy(); }
+    }
+    // (3) ページ外にはみ出した画像の画素を削除する段。
+    // ページ枠の外を覆う帯4枚を Redact 注釈にして適用すると、ページ外の
+    // 画像画素が白になる。黒箱・線画・文字は触らないので、黒塗り結果には
+    // 影響しない。ページ外に出ている画像があるページだけ処理し、
+    // そうでないページの画像は再圧縮しない。
+    // 帯の外側への広がり M は、実際の画像のはみ出し量 + 余裕ぶんにする。
+    // 斜めに貼られた画像では、MuPDF がページ座標の矩形を画像座標の外接矩形へ
+    // 変換するため、M を極端に大きくすると見えている画素まで広く消える。
+    for (let idx = 0; idx < out.countPages(); idx++) {
+      const page = out.loadPage(idx);
+      try {
+        const pb = page.getBounds();
+        const placement = inspectPlacement(page, pb);
+        if (!placement.outside) continue;
+        const M = Math.max(placement.reach, 0) + 10;
+        const bands = [
+          [pb[0] - M, pb[1] - M, pb[0], pb[3] + M],         // 左
+          [pb[2], pb[1] - M, pb[2] + M, pb[3] + M],         // 右
+          [pb[0] - M, pb[1] - M, pb[2] + M, pb[1]],         // 上
+          [pb[0] - M, pb[3], pb[2] + M, pb[3] + M],         // 下
+        ];
+        for (const b of bands) addRedactAnnot(page, b);
+        page.applyRedactions(false,
+          mupdf.PDFPage.REDACT_IMAGE_PIXELS,
+          mupdf.PDFPage.REDACT_LINE_ART_NONE,
+          mupdf.PDFPage.REDACT_TEXT_NONE);
       } finally { page.destroy(); }
     }
     scrubMetadata(out);

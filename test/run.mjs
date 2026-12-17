@@ -139,6 +139,11 @@ check("scan-skewed: 警告に「ページの外」と「Acrobat」を含む",
   warnSkew.text.includes("ページの外") && warnSkew.text.includes("Acrobat"),
   warnSkew.text);
 await page.screenshot({ path: `${work}/warn-skewed.png` });
+await openPdf("clip-hidden");
+const warnClip = await warnState();
+check("clip-hidden: 警告バーが表示される", !warnClip.hidden && warnClip.visible);
+check("clip-hidden: 警告に「ページの外」を含む",
+  warnClip.text.includes("ページの外"), warnClip.text);
 await openPdf("scan");
 const warnScan = await warnState();
 check("scan: 警告は出ない", warnScan.hidden && !warnScan.visible, warnScan.text);
@@ -163,6 +168,7 @@ const cases = [
   ["shared-image", [50, 150, 250, 215]],     // 同じXObjectの片方だけ
   ["scan-clipped", [100, 300, 500, 430]],    // クリッピングで見えていない中央
   ["scan-invisible", [100, 300, 500, 430]],  // 表示オフのレイヤー
+  ["clip-hidden", [100, 600, 250, 680]],     // ページ外へはみ出した画像
   ["metadata", [40, 140, 555, 200]],         // メタデータ満載
 ];
 const caseHashes = new Map(cases.map(([n]) => [n, hash(`${work}/${n}.pdf`)]));
