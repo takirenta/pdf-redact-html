@@ -259,6 +259,11 @@ function deleteRect(i) {
 
 els.stage.addEventListener("pointerdown", (e) => {
   if (!doc || e.button !== 0) return;
+  // ページをクリックしたら、ヘッダーの入力欄（角度スライダー）から
+  // フォーカスを外す。スライダーにフォーカスが残ったままだと、
+  // Delete や ← / → がページではなくスライダーの操作になってしまう。
+  const ae = document.activeElement;
+  if (ae && ae !== document.body && typeof ae.blur === "function") ae.blur();
   const [x, y] = stagePos(e);
   drag = { x, y, moved: false, draft: null };
   els.stage.setPointerCapture(e.pointerId);
@@ -280,6 +285,8 @@ els.stage.addEventListener("pointermove", (e) => {
   d.style.top = Math.min(drag.y, y) + "px";
   d.style.width = Math.abs(x - drag.x) + "px";
   d.style.height = Math.abs(y - drag.y) + "px";
+  // 離す前から回った見た目にする（新規の矩形は lastAngle を引き継ぐ）
+  if (lastAngle) d.style.transform = `rotate(${lastAngle}deg)`;
 });
 
 els.stage.addEventListener("pointerup", (e) => {
@@ -302,14 +309,15 @@ els.stage.addEventListener("pointerup", (e) => {
   let x0 = Math.min(d.x, x), x1 = Math.max(d.x, x);
   let y0 = Math.min(d.y, y), y1 = Math.max(d.y, y);
   if (x1 - x0 < 3 || y1 - y0 < 3) return;
-  // PDF座標へ変換し、ページ内へ切り詰める
-  const r = [
+  // PDF座標へ変換し、ページ内へ切り詰める。角度を付けている場合は、
+  // 回転後の外接矩形がページから出ないよう中心を保って縮める。
+  const r = fitRotated([
     Math.max(bounds[0] + x0 / scale, bounds[0]),
     Math.max(bounds[1] + y0 / scale, bounds[1]),
     Math.min(bounds[0] + x1 / scale, bounds[2]),
     Math.min(bounds[1] + y1 / scale, bounds[3]),
     lastAngle,
-  ];
+  ]);
   if (r[2] <= r[0] || r[3] <= r[1]) return;
   if (!redactions.has(pageIndex)) redactions.set(pageIndex, []);
   redactions.get(pageIndex).push(r);
@@ -327,7 +335,12 @@ els.angle.addEventListener("input", () => {
   const deg = Number(els.angle.value) || 0;
   lastAngle = deg;
   const rects = redactions.get(pageIndex) || [];
-  if (selected >= 0 && rects[selected]) rects[selected][4] = deg;
+  if (selected >= 0 && rects[selected]) {
+    rects[selected][4] = deg;
+    // 回転してページの外へ出る分は、中心を保って縮める
+    const fit = fitRotated(rects[selected]);
+    for (let i = 0; i < 4; i++) rects[selected][i] = fit[i];
+  }
   drawRects();
 });
 
@@ -448,6 +461,28 @@ function scrubMetadata(out) {
   }
 }
 
+// 回転した矩形の四隅を、中心まわりに回転して返す
+// （画面上で時計回りが正、y-down のページ座標）。
+function rotatedCorners(r) {
+  const [x0, y0, x1, y1] = r;
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  const t = (r[4] || 0) * Math.PI / 180;
+  const cos = Math.cos(t), sin = Math.sin(t);
+  return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => {
+    const dx = x - cx, dy = y - cy;
+    return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
+  });
+}
+
+// 回転後の外接矩形（軸平行）。
+function rotatedBounds(r) {
+  const corners = rotatedCorners(r);
+  return [
+    Math.min(...corners.map((c) => c[0])), Math.min(...corners.map((c) => c[1])),
+    Math.max(...corners.map((c) => c[0])), Math.max(...corners.map((c) => c[1])),
+  ];
+}
+
 // 回転した矩形を、細い軸平行の矩形（スラブ）の列に分解する。
 // MuPDF は黒塗りを軸平行の矩形として処理し、QuadPoints は使わないので、
 // 回転したままの注釈では狙った形にならない。ページ座標の y 方向に
@@ -455,15 +490,7 @@ function scrubMetadata(out) {
 // x 範囲は帯の中にある多角形（辺と帯の交点、帯に含まれる頂点）の
 // x の最小・最大なので、回転矩形を必ず覆う（外には少し広めに出る）。
 function rotatedSlabs(r) {
-  const [x0, y0, x1, y1] = r;
-  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-  const t = (r[4] || 0) * Math.PI / 180;
-  const cos = Math.cos(t), sin = Math.sin(t);
-  // 四隅を中心まわりに回転（画面上で時計回りが正、y-down のページ座標）
-  const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => {
-    const dx = x - cx, dy = y - cy;
-    return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
-  });
+  const corners = rotatedCorners(r);
   const ymin = Math.min(...corners.map((c) => c[1]));
   const ymax = Math.max(...corners.map((c) => c[1]));
   const n = Math.min(64, Math.max(1, Math.ceil(ymax - ymin)));
@@ -493,6 +520,34 @@ function redactRects(r) {
   return rotatedSlabs(r);
 }
 
+// 角度を付けて回転したあとの外接矩形がページの外へ出る場合は、
+// 中心を保ったまま縮めてページ内に収める。角度0なら何もしない。
+function fitRotated(r) {
+  const deg = r[4] || 0;
+  if (Math.abs(deg) < 1e-9) return r;
+  const [x0, y0, x1, y1] = r;
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  const hw = (x1 - x0) / 2, hh = (y1 - y0) / 2;
+  const t = deg * Math.PI / 180;
+  // 外接矩形の半幅・半高（角度の正負によらず同じ式になるよう絶対値を取る）
+  const bw = hw * Math.abs(Math.cos(t)) + hh * Math.abs(Math.sin(t));
+  const bh = hw * Math.abs(Math.sin(t)) + hh * Math.abs(Math.cos(t));
+  const availW = Math.min(cx - bounds[0], bounds[2] - cx);
+  const availH = Math.min(cy - bounds[1], bounds[3] - cy);
+  // 幅・高さが0の矩形や、中心がページの外にある矩形では何もしない
+  if (!(bw > 0) || !(bh > 0) || !(availW > 0) || !(availH > 0)) return r;
+  const s = Math.min(1, availW / bw, availH / bh);
+  if (!(s < 1)) return r;
+  return [cx - hw * s, cy - hh * s, cx + hw * s, cy + hh * s, deg];
+}
+
+function addRedactAnnot(page, rect) {
+  const a = page.createAnnotation("Redact");
+  a.setRect(rect);
+  a.update();
+  a.destroy();
+}
+
 function makeRedactedBytes() {
   // 元のバイト列を開き直して処理する。表示中のドキュメントも
   // 元ファイルも変更されない。
@@ -502,15 +557,28 @@ function makeRedactedBytes() {
       if (!rects.length) continue;
       const page = out.loadPage(idx);
       try {
+        // (1) 線画だけの段。
+        // MuPDF の線画削除は「1つの Redact 注釈の矩形に bbox が完全に
+        // 入っているか」で判定する。スラブに分割した注釈は1枚ずつが細い
+        // ので、回転矩形の中の線画（罫線・印影の輪郭など）は消えない。
+        // 角度つき矩形1つにつき、その回転後外接矩形を Redact 注釈にして
+        // 1枚ずつ適用する（複数の注釈を同時に置くと、最初に交差した注釈で
+        // 判定が打ち切られて漏れる）。黒箱は描かず、文字も画像も触らない。
         for (const r of rects) {
-          for (const s of redactRects(r)) {
-            const a = page.createAnnotation("Redact");
-            a.setRect(s);
-            a.update();
-            a.destroy();
-          }
+          if (Math.abs(r[4] || 0) < 1e-9) continue;
+          addRedactAnnot(page, rotatedBounds(r));
+          page.applyRedactions(false,
+            mupdf.PDFPage.REDACT_IMAGE_NONE,
+            mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED,
+            mupdf.PDFPage.REDACT_TEXT_NONE);
         }
-        // 黒箱あり／画像は覆われたピクセルだけ消去／線画は覆われたもの／文字削除
+        // (2) 本番の段。全矩形（スラブ含む）を注釈にして、
+        // 黒箱あり／画像は覆われたピクセルだけ消去／線画は覆われたもの／
+        // 文字削除。黒箱を先に描くと (1) の線画削除で黒箱ごと消えるので、
+        // 必ず (1) → (2) の順で行う。applyRedactions 後、Redact 注釈は
+        // MuPDF 側で消える。
+        for (const r of rects)
+          for (const s of redactRects(r)) addRedactAnnot(page, s);
         page.applyRedactions(true,
           mupdf.PDFPage.REDACT_IMAGE_PIXELS,
           mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED,
@@ -616,11 +684,18 @@ els.prev.addEventListener("click", prevPage);
 els.next.addEventListener("click", nextPage);
 
 document.addEventListener("keydown", (e) => {
+  const t = e.target;
+  // 入力欄（角度スライダーなど）にフォーカスがあるときは、
+  // その要素の操作を邪魔しないよう Delete/←/→ を無視する。
+  // ファイルを開く・保存は入力中でも使えるように残す。
+  const inField = !!(t && (t.isContentEditable ||
+    /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || "")));
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
     e.preventDefault(); pickPdf();
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
     e.preventDefault(); save();
-  } else if (e.key === "Delete" || e.key === "Backspace") {
+  } else if (inField) return;
+  else if (e.key === "Delete" || e.key === "Backspace") {
     if (doc && selected >= 0) { e.preventDefault(); deleteRect(selected); }
   } else if (e.key === "ArrowLeft") prevPage();
   else if (e.key === "ArrowRight") nextPage();

@@ -199,6 +199,23 @@ doc = fitz.open(); p = doc.new_page(width=H, height=W)
 p.insert_image(p.rect, pixmap=scan, rotate=90, keep_proportion=False)
 doc.save(os.path.join(out, "image-rotated.pdf"), deflate=True); doc.close()
 
+# --- ベクター図形（角度つき矩形でも線画が消えることの確認用） ---
+# 600x800のページに、赤い正方形の輪郭（270..330, 350..410、線幅3）、
+# 横線 (100,300)-(500,300)、文字 "SECRET TEXT" を置く。
+# テストでは [150, 330, 450, 430] をドラッグして角度2.5度を付けて黒塗りする。
+# 回転後の外接矩形は x=147.96..452.04, y=323.51..436.49 なので、
+# 正方形は完全に入り（→消える）、横線（y=300）は外に出る（→残る）。
+# 2ページ目は、→キーでページが変わらないことの確認用。
+VW, VH = 600, 800
+doc = fitz.open(); p = doc.new_page(width=VW, height=VH)
+p.draw_rect(fitz.Rect(270, 350, 330, 410), color=(1, 0, 0), width=3)
+p.draw_line(fitz.Point(100, 300), fitz.Point(500, 300), color=(0, 0, 0), width=1)
+p.insert_text((210, 400), "SECRET TEXT", fontname="helv", fontsize=20)
+p.insert_text((100, 100), "PUBLIC VECTOR PAGE", fontname="helv", fontsize=12)
+p = doc.new_page(width=VW, height=VH)
+p.insert_text((100, 100), "PUBLIC VECTOR PAGE 2", fontname="helv", fontsize=12)
+doc.save(os.path.join(out, "vector-seal.pdf")); doc.close()
+
 # 同じ画像XObjectを2か所に配置（片方だけ黒塗りする）
 doc = fitz.open(); p = doc.new_page(width=W, height=H)
 xref = p.insert_image(fitz.Rect(0, 0, 300, 400), pixmap=scan)
