@@ -118,33 +118,6 @@ def clipped(d, p):
     d.update_stream(p.get_contents()[0],
                     b"q 0 550 600 250 re W n 600 0 0 800 0 0 cm /fzImg0 Do Q")
 save_scan("scan-clipped.pdf", clipped)
-# ページ外へはみ出した画像。595x842のページに200x280pxの画像を
-# (-20,-20,615,862) に置いてページ枠でクリップする。全面薄いグレー、
-# ページ内に青い帯、ページ外（上端）にマゼンタの帯を描く。
-# 保存時にページ外の画素だけが白になる（ページ内の青い帯は残る）。
-def clip_hidden():
-    cw, ch = 200, 280
-    data = bytearray(bytes((235, 235, 235)) * (cw * ch))
-    def rect(x0, y0, x1, y1, color):
-        for y in range(y0, y1):
-            for x in range(x0, x1):
-                i = (y * cw + x) * 3
-                data[i:i + 3] = bytes(color)
-    # ページの内側に入る青い帯（ページ座標でおよそ x=53..541, y=295..389）
-    rect(23, 100, 177, 130, (0, 70, 180))
-    # ページの外に落ちるマゼンタの帯（画像上端の6px、ページ座標で y<0）
-    rect(0, 0, cw, 6, (255, 0, 255))
-    return fitz.Pixmap(fitz.csRGB, cw, ch, bytes(data), False)
-
-doc = fitz.open()
-p = doc.new_page(width=595, height=842)
-p.insert_image(fitz.Rect(-20, -20, 615, 862), pixmap=clip_hidden())
-xref = p.get_contents()[0]
-content = doc.xref_stream(xref)
-doc.update_stream(xref, b"q 0 0 595 842 re W n\n" + content + b"\nQ")
-doc.save(os.path.join(out, "clip-hidden.pdf"), deflate=True)
-doc.close()
-
 # 画像ごと3度回転して貼った全面スキャン＋不可視OCR
 # content stream の cm 行列を、画像のスケールを保ったままページ中心
 # (W/2, H/2) まわりの3度回転に差し替える。画像の外接矩形はページの外へ

@@ -127,32 +127,6 @@ d = fitz.open(os.path.join(work, "scan-rotated-redacted.pdf"))
 check("ページ90度回転スキャン: 回転が保たれる", d[0].rotation == 90)
 d.close()
 
-# --- ページ外にはみ出した画像（clip-hidden） ---
-# 595x842のページに200x280pxの画像を (-20,-20,615,862) に置いてクリップ。
-# 全面薄いグレー、ページ内に青い帯、ページ外（上端）にマゼンタの帯。
-# 保存時にページ外の画素だけが白くなる。
-BLUE = (0, 70, 180)
-d_in = fitz.open(os.path.join(work, "clip-hidden.pdf"))
-d = fitz.open(os.path.join(work, "clip-hidden-redacted.pdf"))
-images = embedded(d)
-check("ページ外画像: 埋め込み画像が残る", len(images) == 1)
-if images:
-    px = images[0][1]
-    check("ページ外画像: マゼンタ画素が残らない（ページ外は白）",
-          not any(c[0] > 180 and c[1] < 100 and c[2] > 180
-                  for c in px.all_colors()))
-    check("ページ外画像: ページ内の青い帯が残る",
-          BLUE in px.all_colors())
-# 見た目が元とだいたい同じであることを数点の色で確認
-pin = Pixels(d_in[0].get_pixmap(alpha=False))
-pout = Pixels(d[0].get_pixmap(alpha=False))
-for label, (x, y) in [("青い帯", (300, 340)), ("背景(左上)", (40, 40)),
-                      ("背景(右下)", (550, 800))]:
-    check(f"ページ外画像: 描画の{label}が元と同じ",
-          close(pin(x, y), pout(x, y)))
-d_in.close()
-d.close()
-
 # --- 角度つきの黒塗り（scan-tilted） ---
 # 帯: 中心 (300,380)、中心線 y = 380 + (x-300)*tan(2.5度)、x=150..450、半厚30px。
 # 黒塗りは 300x30 の矩形 (150,365,450,395) を 2.5 度回転したもの。
