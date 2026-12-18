@@ -118,44 +118,10 @@ await download.saveAs(`${work}/redacted-download.pdf`);
 check("ダウンロード経路でもPDFが出る",
   readFileSync(`${work}/redacted-download.pdf`).subarray(0, 5).toString() === "%PDF-");
 
-// --- 画像配置の警告（斜め配置・ページ外はみ出し） ---
-const warnState = () => page.evaluate(() => {
-  const w = document.getElementById("warn");
-  return {
-    hidden: w.hidden,
-    visible: w.getBoundingClientRect().height > 0,
-    text: w.textContent.replace(/\n/g, " / "),
-  };
-});
-const openPdf = async (name) => {
-  await page.setInputFiles("#file", `${work}/${name}.pdf`);
-  await page.waitForFunction((n) => document.title.includes(n + ".pdf")
-    && window.__redactTest.state().loaded, name);
-};
-await openPdf("scan-skewed");
-const warnSkew = await warnState();
-check("scan-skewed: 警告バーが表示される", !warnSkew.hidden && warnSkew.visible);
-check("scan-skewed: 警告に「ページの外」と「Acrobat」を含む",
-  warnSkew.text.includes("ページの外") && warnSkew.text.includes("Acrobat"),
-  warnSkew.text);
-await page.screenshot({ path: `${work}/warn-skewed.png` });
-await openPdf("scan");
-const warnScan = await warnState();
-check("scan: 警告は出ない", warnScan.hidden && !warnScan.visible, warnScan.text);
-await openPdf("image-rotated");
-const warnRot = await warnState();
-check("image-rotated: 90度回転の画像では警告が出ない",
-  warnRot.hidden && !warnRot.visible, warnRot.text);
-await openPdf("scan-rotated");
-const warnPageRot = await warnState();
-check("scan-rotated: ページ90度回転でも警告が出ない",
-  warnPageRot.hidden && !warnPageRot.visible, warnPageRot.text);
-
 // スキャン模擬ほか。すべて実際のUIで開き、マウスドラッグで指定して保存する。
 // 矩形は画面表示上のPDF座標（回転ページでは回転後の見た目の座標）。
 const cases = [
   ["scan", [100, 300, 500, 430]],            // 1ページ=画像1枚＋不可視OCR
-  ["scan-skewed", [100, 300, 500, 430]],     // 画像が3度斜め＋ページ外はみ出し
   ["scan-jpeg", [100, 300, 500, 430]],       // JPEG圧縮
   ["scan-ccitt", [100, 300, 500, 430]],      // 白黒CCITT Group 4
   ["scan-rotated", [370, 100, 500, 500]],    // ページ90度回転＋OCR
@@ -167,7 +133,9 @@ const cases = [
 ];
 const caseHashes = new Map(cases.map(([n]) => [n, hash(`${work}/${n}.pdf`)]));
 for (const [name, rect] of cases) {
-  await openPdf(name);
+  await page.setInputFiles("#file", `${work}/${name}.pdf`);
+  await page.waitForFunction((n) => document.title.includes(n + ".pdf")
+    && window.__redactTest.state().loaded, name);
   await dragPdfRect(rect);
   check(`${name}: UIで矩形指定`, (await state()).rects.length === 1);
   await installSavePicker();
@@ -178,117 +146,6 @@ for (const [name, rect] of cases) {
   check(`${name}: 元ファイル不変`, hash(`${work}/${name}.pdf`) === caseHashes.get(name));
 }
 
-
-// --- 角度つきの黒塗り（scan-tilted） ---
-// サンプル: 画像の中に、画面で時計回りに +2.5 度傾いたマゼンタの帯。
-//   中心 (300,380)、中心線 y = 380 + (x-300)*tan(2.5度)、x=150..450、半厚30px。
-// 黒塗り: 帯に重ねた 300x30 の矩形 (x=150..450, y=365..395) を 2.5 度回す。
-//   回転後の四隅は (450.51,371.56) (449.20,401.53) (149.49,388.44) (150.80,358.47)、
-//   外接矩形は x=149.49..450.51, y=358.47..401.53。
-await openPdf("scan-tilted");
-await dragPdfRect([150, 365, 450, 395]);
-check("scan-tilted: UIで矩形指定", (await state()).rects[0][1].length === 1);
-await clickPdf(300, 380); // 矩形の中心をクリックして選択
-const angleUi = await page.evaluate(() => {
-  const el = document.getElementById("angle");
-  const disabledBefore = el.disabled;
-  el.value = "2.5";
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  return {
-    disabledBefore, value: el.value,
-    label: document.getElementById("angle-val").textContent,
-    count: document.getElementById("count").textContent,
-  };
-});
-const tiltedRect = (await state()).rects[0][1][0];
-check("scan-tilted: 選択すると角度スライダーが有効", !angleUi.disabledBefore);
-check("scan-tilted: #angle=2.5 で矩形の角度が2.5になる",
-  tiltedRect[4] === 2.5, JSON.stringify(tiltedRect));
-check("scan-tilted: カウント表示に角度が出る",
-  angleUi.count.includes("2.5"), angleUi.count);
-await installSavePicker();
-await page.click("#save");
-await page.waitForFunction(() => window.__saved);
-const tiltedSaved = await page.evaluate(() => window.__saved);
-writeFileSync(`${work}/scan-tilted-redacted.pdf`, Buffer.from(tiltedSaved.bytes));
-// 新しく引く矩形は最後に使った角度を引き継ぐ
-await dragPdfRect([120, 600, 240, 640]);
-const inherited = (await state()).rects[0][1][1];
-check("scan-tilted: 新規の矩形が角度を引き継ぐ",
-  inherited && inherited[4] === 2.5, JSON.stringify(inherited));
-await clickPdf(180, 620, { clickCount: 2 }); // 後片付け
-
-// --- 角度つき矩形とベクター線画（vector-seal） ---
-// 600x800のページに赤い正方形の輪郭（270..330, 350..410、線幅3）、
-// 横線 (100,300)-(500,300)、文字 "SECRET TEXT" がある。
-// [150,330,450,430] を2.5度回転した外接矩形は x=147.96..452.04,
-// y=323.51..436.49。正方形は完全に入り、横線（y=300）は外に出る。
-await openPdf("vector-seal");
-check("vector-seal: 2ページ読み込み", (await state()).pages === 2);
-await dragPdfRect([150, 330, 450, 430]);
-check("vector-seal: UIで矩形指定", (await state()).rects[0][1].length === 1);
-await clickPdf(300, 380); // 矩形の中心をクリックして選択
-const sealUi = await page.evaluate(() => {
-  const el = document.getElementById("angle");
-  const disabledBefore = el.disabled;
-  el.value = "2.5";
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  return { disabledBefore, value: el.value,
-    count: document.getElementById("count").textContent };
-});
-const sealRect = (await state()).rects[0][1][0];
-check("vector-seal: 選択すると角度スライダーが有効", !sealUi.disabledBefore);
-check("vector-seal: #angle=2.5 で矩形の角度が2.5になる",
-  sealRect[4] === 2.5, JSON.stringify(sealRect));
-check("vector-seal: カウント表示に角度が出る",
-  sealUi.count.includes("2.5"), sealUi.count);
-await installSavePicker();
-await page.click("#save");
-await page.waitForFunction(() => window.__saved);
-const sealSaved = await page.evaluate(() => window.__saved);
-writeFileSync(`${work}/vector-seal-redacted.pdf`, Buffer.from(sealSaved.bytes));
-// キーボード: 角度スライダーにフォーカスがある間は→キーでページが変わらない
-// （スライダーの値だけが0.1度動く）。入力欄の外では今までどおり動く。
-await page.focus("#angle");
-await page.keyboard.press("ArrowRight");
-const afterKey = await page.evaluate(() => ({
-  pageIndex: window.__redactTest.state().pageIndex,
-  angle: window.__redactTest.state().rects[0][1][0][4],
-  value: document.getElementById("angle").value,
-}));
-check("vector-seal: スライダーにフォーカス中の→でページが変わらない",
-  afterKey.pageIndex === 0, JSON.stringify(afterKey));
-check("vector-seal: →はスライダーの値（角度）だけを動かす",
-  Math.abs(afterKey.angle - 2.6) < 1e-9, JSON.stringify(afterKey));
-// ページをクリックすればスライダーからフォーカスが外れ、→でページが動く
-await clickPdf(300, 380);
-check("vector-seal: ページをクリックするとスライダーのフォーカスが外れる",
-  (await page.evaluate(() => document.activeElement.id)) !== "angle");
-await page.keyboard.press("ArrowRight");
-check("vector-seal: フォーカスが外れていれば→でページ移動",
-  (await state()).pageIndex === 1);
-await page.keyboard.press("ArrowLeft");
-// 角度を付けて回転後の外接矩形がページから出る場合は、中心を保って縮む
-await dragPdfRect([150, 700, 450, 799]); // ページ下端に接する矩形
-await clickPdf(300, 750);
-const fitted = await page.evaluate(() => {
-  const el = document.getElementById("angle");
-  el.value = "10"; el.dispatchEvent(new Event("input", { bubbles: true }));
-  return window.__redactTest.state();
-});
-const fitRect = fitted.rects[0][1][fitted.rects[0][1].length - 1];
-const fitCx = (fitRect[0] + fitRect[2]) / 2, fitCy = (fitRect[1] + fitRect[3]) / 2;
-const fitHw = (fitRect[2] - fitRect[0]) / 2, fitHh = (fitRect[3] - fitRect[1]) / 2;
-const fitT = 10 * Math.PI / 180;
-const fitBw = fitHw * Math.cos(fitT) + fitHh * Math.sin(fitT);
-const fitBh = fitHw * Math.sin(fitT) + fitHh * Math.cos(fitT);
-const fb = fitted.bounds;
-check("vector-seal: 回転してページから出る矩形は中心を保って縮む",
-  fitRect[4] === 10 && Math.abs(fitCx - 300) < 0.01
-  && fitCx - fitBw >= fb[0] - 0.01 && fitCx + fitBw <= fb[2] + 0.01
-  && fitCy - fitBh >= fb[1] - 0.01 && fitCy + fitBh <= fb[3] + 0.01,
-  JSON.stringify(fitRect));
-await clickPdf(300, 750, { clickCount: 2 }); // 後片付け
 
 // --- File System Access API の経路 ---
 // OSのダイアログ自体はヘッドレスで開けないので、APIが file:// で

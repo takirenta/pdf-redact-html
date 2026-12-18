@@ -22,7 +22,7 @@ const els = {
   prev: $("prev"), next: $("next"), pageLabel: $("page-label"),
   status: $("status"), stageWrap: $("stage-wrap"), stage: $("stage"),
   img: $("page-img"), overlay: $("overlay"), empty: $("empty"),
-  count: $("count"), warn: $("warn"),
+  count: $("count"),
   angle: $("angle"), angleVal: $("angle-val"),
 };
 
@@ -38,7 +38,6 @@ let selected = -1;          // 選択中の矩形index（表示中ページ）
 let lastAngle = 0;          // 角度スライダーの値（度）。新規の矩形が引き継ぐ
 let imageUrl = null;
 let busy = false;
-let placementCache = new Map(); // pageIndex -> {outside}
 
 function setStatus(text) { els.status.textContent = text || ""; }
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -81,69 +80,10 @@ async function loadFile(file, handle = null) {
     doc = d; originalBytes = bytes; originalName = file.name || "document.pdf";
     originalHandle = handle;
     pageIndex = 0; redactions = new Map(); selected = -1;
-    placementCache = new Map(); lastAngle = 0;
+    lastAngle = 0;
     document.title = "PDF黒塗りツール - " + originalName;
     drawPage();
   } finally { busy = false; setStatus(""); }
-}
-
-// ---------- 画像配置の検査 ----------
-//
-// スキャンPDFでは、ページ全面の画像がページの外へはみ出していることがある。
-// はみ出した部分は画面にも映らず、黒塗りもできないので、
-// ページを開いたときに警告を出す。斜めに置いてあるだけなら警告しない。
-//
-// 画像の配置行列（CTM）は MuPDF の Device コールバックで取れる。
-// ctm は [a,b,c,d,e,f] で、page.getBounds() や黒塗り矩形と同じ y-down の
-// 座標系。検査はページごとに一度だけ行い、結果をキャッシュする。
-
-const OUTSIDE_TOL = 0.5; // pt。ページ外とみなすはみ出し量
-
-function imageCtmList(page) {
-  const list = [];
-  const dev = new mupdf.Device({
-    fillImage(image, ctm) { list.push([...ctm]); },
-    fillImageMask(image, ctm) { list.push([...ctm]); },
-  });
-  try { page.run(dev, mupdf.Matrix.identity); }
-  finally { try { dev.close(); } finally { dev.destroy(); } }
-  return list;
-}
-
-function inspectPlacement(page, pb) {
-  let outside = false;
-  for (const [a, b, c, d, e, f] of imageCtmList(page)) {
-    // 画像の四隅をページ座標に写して外接矩形を取る
-    const xs = [e, a + e, c + e, a + c + e];
-    const ys = [f, b + f, d + f, b + d + f];
-    if (Math.min(...xs) < pb[0] - OUTSIDE_TOL ||
-        Math.max(...xs) > pb[2] + OUTSIDE_TOL ||
-        Math.min(...ys) < pb[1] - OUTSIDE_TOL ||
-        Math.max(...ys) > pb[3] + OUTSIDE_TOL) outside = true;
-  }
-  return { outside };
-}
-
-function imagePlacement(index, page, b) {
-  if (placementCache.has(index)) return placementCache.get(index);
-  let info;
-  // 検査に失敗したページは黙って見逃す（読み込みは止めない）
-  try { info = inspectPlacement(page, b); }
-  catch (e) { info = { outside: false }; }
-  placementCache.set(index, info);
-  return info;
-}
-
-function drawWarn(info) {
-  if (!(info && info.outside)) {
-    els.warn.textContent = "";
-    els.warn.hidden = true;
-    return;
-  }
-  els.warn.textContent = "⚠ 画像がページの外にはみ出しています。" +
-    "見えない部分は黒塗りできません。" +
-    "Acrobatなどで真っ直ぐに補正してから使うのがおすすめです。";
-  els.warn.hidden = false;
 }
 
 // ---------- ページ表示 ----------
@@ -154,14 +94,11 @@ function drawPage() {
     els.empty.style.display = ""; els.stage.style.display = "none";
     els.pageLabel.textContent = "PDFを開いてください";
     els.count.textContent = "";
-    drawWarn(null);
     return;
   }
   const page = doc.loadPage(pageIndex);
   try {
     bounds = page.getBounds();
-    // 警告バーの分だけステージの高さが変わるので、scale を出す前に反映する
-    drawWarn(imagePlacement(pageIndex, page, bounds));
     const pw = bounds[2] - bounds[0], ph = bounds[3] - bounds[1];
     const cw = Math.max(els.stageWrap.clientWidth - 16, 100);
     const ch = Math.max(els.stageWrap.clientHeight - 16, 100);
@@ -401,20 +338,6 @@ function scrubDict(d) {
                      "ContactInfo", "ByteRange"]) d.delete(k);
 }
 
-function scrubWalk(obj, depth = 0) {
-  // 直接オブジェクトの入れ子を辿る。間接オブジェクトは
-  // 全オブジェクト走査の側で一度だけ処理する。
-  if (!obj || obj.isNull() || obj.isIndirect() || depth > 30) return;
-  if (obj.isDictionary()) {
-    scrubDict(obj);
-    const vals = [];
-    obj.forEach((v) => vals.push(v));
-    for (const v of vals) scrubWalk(v, depth + 1);
-  } else if (obj.isArray()) {
-    for (let i = 0; i < obj.length; i++) scrubWalk(obj.get(i), depth + 1);
-  }
-}
-
 function scrubMetadata(out) {
   const trailer = out.getTrailer();
   trailer.delete("Info"); // 文書情報ごと（カスタム項目も含む）
@@ -435,28 +358,22 @@ function scrubMetadata(out) {
     const form = resolveObj(root.get("AcroForm"));
     if (form && form.isDictionary()) { form.delete("XFA"); form.delete("SigFlags"); }
   }
-  // 添付・メディア注釈をページから外す
+  // ページと注釈を1つずつ掃除し、添付・メディア注釈は注釈ごと外す。
+  // 全オブジェクトを列挙して舐める方法は取らない。MuPDF.js では、
+  // 黒塗り後に全ての間接オブジェクトを resolve して回ると、
+  // 複数ページの大きなスキャン画像のストリームが落ちるため。
   for (let i = 0; i < out.countPages(); i++) {
     const page = resolveObj(out.findPage(i));
+    if (page && page.isDictionary()) scrubDict(page);
     const annots = page && resolveObj(page.get("Annots"));
     if (!annots || !annots.isArray()) continue;
     for (let j = annots.length - 1; j >= 0; j--) {
       const a = resolveObj(annots.get(j));
-      if (a && a.isDictionary() && DROP_ANNOTS.has(nameOf(a.get("Subtype"))))
-        annots.delete(j);
-    }
-  }
-  // 全ての間接オブジェクトと、その直接の入れ子を掃除する
-  for (let i = 1; i < out.countObjects(); i++) {
-    const obj = resolveObj(out.newIndirect(i));
-    if (!obj || obj.isNull()) continue;
-    if (obj.isDictionary()) {
-      scrubDict(obj);
-      const vals = [];
-      obj.forEach((v) => vals.push(v));
-      for (const v of vals) scrubWalk(v);
-    } else if (obj.isArray()) {
-      for (let j = 0; j < obj.length; j++) scrubWalk(obj.get(j));
+      if (a && a.isDictionary()) {
+        scrubDict(a);
+        if (DROP_ANNOTS.has(nameOf(a.get("Subtype"))))
+          annots.delete(j);
+      }
     }
   }
 }
@@ -472,15 +389,6 @@ function rotatedCorners(r) {
     const dx = x - cx, dy = y - cy;
     return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
   });
-}
-
-// 回転後の外接矩形（軸平行）。
-function rotatedBounds(r) {
-  const corners = rotatedCorners(r);
-  return [
-    Math.min(...corners.map((c) => c[0])), Math.min(...corners.map((c) => c[1])),
-    Math.max(...corners.map((c) => c[0])), Math.max(...corners.map((c) => c[1])),
-  ];
 }
 
 // 回転した矩形を、細い軸平行の矩形（スラブ）の列に分解する。
@@ -557,28 +465,9 @@ function makeRedactedBytes() {
       if (!rects.length) continue;
       const page = out.loadPage(idx);
       try {
-        // (1) 線画だけの段。
-        // MuPDF の線画削除は「1つの Redact 注釈の矩形に bbox が完全に
-        // 入っているか」で判定する。スラブに分割した注釈は1枚ずつが細い
-        // ので、回転矩形の中の線画（罫線・印影の輪郭など）は消えない。
-        // 角度つき矩形1つにつき、その回転後外接矩形を Redact 注釈にして
-        // 1枚ずつ適用する（複数の注釈を同時に置くと、最初に交差した注釈で
-        // 判定が打ち切られて漏れる）。黒箱は描かず、文字も画像も触らない。
-        for (const r of rects) {
-          if (Math.abs(r[4] || 0) < 1e-9) continue;
-          addRedactAnnot(page, rotatedBounds(r));
-          page.applyRedactions(false,
-            mupdf.PDFPage.REDACT_IMAGE_NONE,
-            mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED,
-            mupdf.PDFPage.REDACT_TEXT_NONE);
-        }
-        // (2) 本番の段。全矩形（スラブ含む）を注釈にして、
-        // 黒箱あり／画像は覆われたピクセルだけ消去／線画は覆われたもの／
-        // 文字削除。黒箱を先に描くと (1) の線画削除で黒箱ごと消えるので、
-        // 必ず (1) → (2) の順で行う。applyRedactions 後、Redact 注釈は
-        // MuPDF 側で消える。
         for (const r of rects)
           for (const s of redactRects(r)) addRedactAnnot(page, s);
+        // 黒箱あり／画像は覆われたピクセルだけ消去／線画は覆われたもの／文字削除
         page.applyRedactions(true,
           mupdf.PDFPage.REDACT_IMAGE_PIXELS,
           mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED,
@@ -697,8 +586,27 @@ document.addEventListener("keydown", (e) => {
   } else if (inField) return;
   else if (e.key === "Delete" || e.key === "Backspace") {
     if (doc && selected >= 0) { e.preventDefault(); deleteRect(selected); }
+  } else if (e.key === " " || e.code === "Space") {
+    // 左手の親指でページめくり。右手はマウスに置いたままにする。
+    // ボタンにフォーカスがあっても、そのボタンの実行には使わない
+    // （keyup 側でも抑止する）。
+    if (doc) {
+      e.preventDefault();
+      if (e.shiftKey) prevPage(); else nextPage();
+    }
   } else if (e.key === "ArrowLeft") prevPage();
   else if (e.key === "ArrowRight") nextPage();
+});
+
+// スペースはボタンの上では keyup で click が発火する。ページめくりに
+// 使ったスペースで「保存」「開く」等が誤作動しないよう keyup も抑える。
+document.addEventListener("keyup", (e) => {
+  const t = e.target;
+  const inField = !!(t && (t.isContentEditable ||
+    /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || "")));
+  if (!inField && doc && (e.key === " " || e.code === "Space")) {
+    e.preventDefault();
+  }
 });
 
 for (const t of ["dragenter", "dragover"]) {

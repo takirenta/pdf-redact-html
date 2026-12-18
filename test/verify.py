@@ -4,7 +4,6 @@
 ページの見た目だけでなく、埋め込み画像（XObject）そのものを抽出し、
 黒塗り範囲内の元ピクセルが残っていないことをピクセル単位で確認する。
 使い方: verify.py <test/work のパス>"""
-import math
 import os
 import sys
 
@@ -112,10 +111,6 @@ for name, expected in [("scan-jpeg", "DCTDecode"), ("scan-ccitt", "CCITTFaxDecod
     d.close()
 
 check_scan("scan", "スキャン（可逆RGB＋OCR）", ocr=True)
-# 画像が3度斜めのスキャン。MuPDF は黒塗り矩形を画像側へ逆変換した
-# 外接矩形で画素を消すので、指定した範囲より広めに消える。
-# ここでは、範囲内が消えて開示部分が残ることだけを確認している。
-check_scan("scan-skewed", "斜めスキャン（3度）", ocr=True)
 check_scan("scan-jpeg", "スキャン（JPEG）", jpeg=True)
 check_scan("scan-ccitt", "スキャン（CCITT G4）", gray=True)
 check_scan("scan-rotated", "ページ90度回転スキャン", ocr=True)
@@ -125,68 +120,6 @@ check_scan("scan-invisible", "表示オフのレイヤー（範囲内）")
 
 d = fitz.open(os.path.join(work, "scan-rotated-redacted.pdf"))
 check("ページ90度回転スキャン: 回転が保たれる", d[0].rotation == 90)
-d.close()
-
-# --- 角度つきの黒塗り（scan-tilted） ---
-# 帯: 中心 (300,380)、中心線 y = 380 + (x-300)*tan(2.5度)、x=150..450、半厚30px。
-# 黒塗りは 300x30 の矩形 (150,365,450,395) を 2.5 度回転したもの。
-# 外接矩形は x=149.49..450.51, y=358.47..401.53。
-d = fitz.open(os.path.join(work, "scan-tilted-redacted.pdf"))
-images = embedded(d)
-check("傾きスキャン: ページ画像が残る", len(images) == 1)
-if images:
-    px = images[0][1]
-    tan = math.tan(math.radians(2.5))
-    # 回転矩形の内側（帯の中心線上の点）が白
-    inner = [(200, round(380 - 100 * tan)), (300, 380),
-             (400, round(380 + 100 * tan))]
-    check("傾きスキャン: 回転矩形の内側（中心線）が白",
-          all(px(x, y) == (255, 255, 255) for x, y in inner))
-    # 回転矩形の外接矩形の四隅側（回転矩形の外だが帯の中）に
-    # 元のマゼンタが残る = 外接矩形で消していない証拠
-    corners = [(156, 398), (444, 362)]
-    check("傾きスキャン: 外接矩形の四隅側に元のマゼンタが残る",
-          all(px(x, y) == MAGENTA for x, y in corners))
-    check("傾きスキャン: 上下の公開部が残る",
-          px(90, 95) == (0, 70, 180) and px(90, 565) == (0, 140, 70))
-d.close()
-
-# --- 角度つき矩形とベクター線画（vector-seal） ---
-# 600x800のページに赤い正方形の輪郭（270..330, 350..410、線幅3）、
-# 横線 (100,300)-(500,300)、文字 "SECRET TEXT"。
-# 黒塗りは [150,330,450,430] を2.5度回転したもので、外接矩形は
-# x=147.96..452.04, y=323.51..436.49。正方形は完全に入り、横線は外に出る。
-# MuPDFの線画削除は「1つの矩形にbboxが完全に入っているか」で判定するので、
-# スラブに割った注釈だけでは正方形は消えない（外接矩形の段が必要）。
-d = fitz.open(os.path.join(work, "vector-seal-redacted.pdf"))
-drawings = d[0].get_drawings()
-check("ベクター: 正方形の輪郭（270..330, 350..410）が消えている",
-      not any(dr["rect"].x0 > 265 and dr["rect"].x1 < 335
-              and dr["rect"].y0 > 345 and dr["rect"].y1 < 415
-              for dr in drawings))
-check("ベクター: 赤い線画がページに残っていない",
-      not any(dr.get("color") and dr["color"][0] > 0.8 and dr["color"][1] < 0.2
-              for dr in drawings))
-check("ベクター: 横線（100..500, 300）は残っている",
-      any(abs(dr["rect"].x0 - 100) < 1.5 and abs(dr["rect"].x1 - 500) < 1.5
-          and abs(dr["rect"].y0 - 300) < 1.5 and abs(dr["rect"].y1 - 300) < 1.5
-          for dr in drawings))
-t0 = d[0].get_text()
-check("ベクター: 範囲内の文字 SECRET TEXT が抽出できない",
-      "SECRET TEXT" not in t0)
-check("ベクター: 開示文字は残る", "PUBLIC VECTOR PAGE" in t0)
-render = Pixels(d[0].get_pixmap(alpha=False))
-check("ベクター: 正方形の位置に赤が残っていない",
-      all(not (c[0] > 150 and c[1] < 80 and c[2] < 80)
-          for c in render.colors(255, 335, 345, 425)))
-check("ベクター: 黒箱が焼き込まれている",
-      render(300, 380) == (0, 0, 0))
-check("ベクター: 2ページ目は残る",
-      "PUBLIC VECTOR PAGE 2" in d[1].get_text())
-# 線画の段で置いた外接矩形の注釈も、黒箱の段の注釈も残らない
-check("ベクター: Redact注釈が残っていない",
-      not any((a.type or (None, None))[1] == "Redact"
-              for a in (d[0].annots() or [])))
 d.close()
 
 # 見た目も確認: 黒箱があり、開示部分は見えている

@@ -25,10 +25,6 @@
   #angle-wrap:has(#angle:disabled) { opacity: .45; }
   #angle { width: 110px; }
   #angle-val { min-width: 3.4em; display: inline-block; }
-  /* 画像配置の警告（ページ外への はみ出し）。hiddenで非表示 */
-  #warn { background: #fff4d6; color: #5c4300; font-size: 13px;
-          line-height: 1.5; padding: 6px 12px; white-space: pre-line;
-          border-bottom: 1px solid #e6c877; }
   #stage-wrap { flex: 1; min-height: 0; background: #404040;
                 display: flex; align-items: center; justify-content: center;
                 overflow: hidden; }
@@ -58,7 +54,6 @@
   <span id="count"></span>
   <span id="status">起動中…</span>
 </header>
-<div id="warn" hidden></div>
 <div id="stage-wrap">
   <div id="empty">「PDFを開く」を押すか、PDFファイルをここへドラッグ＆ドロップしてください。<br>
   ファイルはこのパソコンの中だけで処理され、どこにも送信されません。<br>
@@ -73,6 +68,7 @@
   <button id="prev">前のページ</button>
   <button id="next">次のページ</button>
   <span id="page-label"></span>
+  <span class="hint">スペース: 次のページ / Shift+スペース: 前のページ</span>
   <details class="license">
     <summary>MuPDF.js <!--MUPDF_VERSION--> を含む / GNU AGPL v3 以降</summary>
     <p>このファイルは Artifex Software, Inc. の MuPDF（MuPDF.js <!--MUPDF_VERSION-->、

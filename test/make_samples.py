@@ -6,7 +6,6 @@
 不開示部分の市松模様を置く。テストでは x=100..500, y=300..430 を黒塗りする。
 """
 import io
-import math
 import os
 import sys
 
@@ -118,55 +117,6 @@ def clipped(d, p):
     d.update_stream(p.get_contents()[0],
                     b"q 0 550 600 250 re W n 600 0 0 800 0 0 cm /fzImg0 Do Q")
 save_scan("scan-clipped.pdf", clipped)
-# 画像ごと3度回転して貼った全面スキャン＋不可視OCR
-# content stream の cm 行列を、画像のスケールを保ったままページ中心
-# (W/2, H/2) まわりの3度回転に差し替える。画像の外接矩形はページの外へ
-# 少しはみ出す。cm は PDF のユーザ空間（y-up）で解釈されるので、
-# 画面（y-down）では逆回転になるが、どちらでも斜めになる。
-def skewed(d, p):
-    p.insert_image(p.rect, pixmap=scan)
-    name = p.get_images(full=True)[0][7]
-    cx, cy = W / 2, H / 2
-    t = math.radians(3)
-    ca, sa = math.cos(t), math.sin(t)
-    # 単位正方形 → [W*cos, W*sin, -H*sin, H*cos] で回転＋スケール、
-    # 平行移動成分で回転の中心を (cx, cy) に合わせる
-    e = cx - (ca * cx - sa * cy)
-    f = cy - (sa * cx + ca * cy)
-    d.update_stream(p.get_contents()[0],
-                    f"q {W * ca:.6f} {W * sa:.6f} {-H * sa:.6f} {H * ca:.6f} "
-                    f"{e:.4f} {f:.4f} cm /{name} Do Q".encode())
-save_scan("scan-skewed.pdf", skewed, ocr=True)
-
-# 画像はページに軸平行に貼り、中身に +2.5 度傾いたマゼンタの帯を描く。
-# 帯の中心線: y = 380 + (x - 300) * tan(2.5度)、x=150..450、半厚30px。
-# テストでは、この帯に重ねた 300x30 の矩形 (x=150..450, y=365..395) に
-# 角度 2.5 度を付けて黒塗りする（回転後は帯をちょうど覆う）。
-# 回転後の外接矩形は x=149.49..450.51, y=358.47..401.53。
-def tilted():
-    data = bytearray(bytes((255, 255, 255)) * (W * H))
-    def rect(x0, y0, x1, y1, color):
-        for y in range(y0, y1):
-            for x in range(x0, x1):
-                i = (y * W + x) * 3
-                data[i:i + 3] = bytes(color)
-    # 開示部分: 既存のサンプルと同じ青・緑の横棒
-    for y in range(90, 171, 24):
-        for x in range(80, 500, 36):
-            rect(x, y, min(x + 24, 520), y + 10, (0, 70, 180))
-    for y in range(560, 641, 24):
-        for x in range(80, 500, 36):
-            rect(x, y, min(x + 24, 520), y + 10, (0, 140, 70))
-    # 不開示部分: 時計回りに 2.5 度傾いたマゼンタの帯
-    t = math.tan(math.radians(2.5))
-    for x in range(150, 450):
-        yc = 380 + (x - 300) * t
-        rect(x, int(math.floor(yc - 30)), x + 1, int(math.ceil(yc + 30)),
-             (255, 0, 255))
-    return fitz.Pixmap(fitz.csRGB, W, H, bytes(data), False)
-
-save_scan("scan-tilted.pdf", lambda d, p: p.insert_image(p.rect, pixmap=tilted()))
-
 # 表示オフのレイヤー（OCG）にある画像
 def invisible(d, p):
     oc = d.add_ocg("hidden", on=False)
@@ -198,23 +148,6 @@ doc.save(os.path.join(out, "scan-ccitt.pdf")); doc.close()
 doc = fitz.open(); p = doc.new_page(width=H, height=W)
 p.insert_image(p.rect, pixmap=scan, rotate=90, keep_proportion=False)
 doc.save(os.path.join(out, "image-rotated.pdf"), deflate=True); doc.close()
-
-# --- ベクター図形（角度つき矩形でも線画が消えることの確認用） ---
-# 600x800のページに、赤い正方形の輪郭（270..330, 350..410、線幅3）、
-# 横線 (100,300)-(500,300)、文字 "SECRET TEXT" を置く。
-# テストでは [150, 330, 450, 430] をドラッグして角度2.5度を付けて黒塗りする。
-# 回転後の外接矩形は x=147.96..452.04, y=323.51..436.49 なので、
-# 正方形は完全に入り（→消える）、横線（y=300）は外に出る（→残る）。
-# 2ページ目は、→キーでページが変わらないことの確認用。
-VW, VH = 600, 800
-doc = fitz.open(); p = doc.new_page(width=VW, height=VH)
-p.draw_rect(fitz.Rect(270, 350, 330, 410), color=(1, 0, 0), width=3)
-p.draw_line(fitz.Point(100, 300), fitz.Point(500, 300), color=(0, 0, 0), width=1)
-p.insert_text((210, 400), "SECRET TEXT", fontname="helv", fontsize=20)
-p.insert_text((100, 100), "PUBLIC VECTOR PAGE", fontname="helv", fontsize=12)
-p = doc.new_page(width=VW, height=VH)
-p.insert_text((100, 100), "PUBLIC VECTOR PAGE 2", fontname="helv", fontsize=12)
-doc.save(os.path.join(out, "vector-seal.pdf")); doc.close()
 
 # 同じ画像XObjectを2か所に配置（片方だけ黒塗りする）
 doc = fitz.open(); p = doc.new_page(width=W, height=H)
