@@ -89,15 +89,7 @@
   </details>
 </footer>
 <script>
-"use strict";
-// MuPDF WebAssembly 本体（base64）。外部ファイルは読み込まない。
-(function () {
-  var b64 = "/*__WASM_BASE64__*/";
-  var bin = atob(b64);
-  var bytes = new Uint8Array(bin.length);
-  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  globalThis["$libmupdf_wasm_Module"] = { wasmBinary: bytes };
-})();
+/*__BOOT_JS__*/
 </script>
 <script type="module">
 /*__APP_JS__*/

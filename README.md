@@ -32,7 +32,7 @@ OCRの不可視文字層が付いている場合も、範囲内の文字を一�
 ## ダウンロードと使い方
 
 1. [Releases](https://github.com/takirenta/pdf-redact-html/releases) から
-   `pdf-redact.html` だけをダウンロードします（約14MB。PDFエンジンごと
+   `pdf-redact.html` だけをダウンロードします（約6.5MB。PDFエンジンごと
    中に入っているためです）。
 2. ダウンロードしたファイルをブラウザ（Edge / Chrome推奨）で開きます。
    ダブルクリックでブラウザが開かない場合は、ブラウザの画面へ
