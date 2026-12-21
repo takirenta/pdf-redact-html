@@ -106,7 +106,7 @@ await page.click("#save");
 await page.waitForFunction(() => window.__saved);
 const saved = await page.evaluate(() => window.__saved);
 check("保存前確認あり", dialogs.some((m) => m.includes("保存しますか")));
-check("別名で保存", saved.name === "sample_黒塗り.pdf", saved.name);
+check("別名で保存", saved.name === "redact_sample.pdf", saved.name);
 writeFileSync(`${work}/redacted.pdf`, Buffer.from(saved.bytes));
 // 保存ダイアログが無い環境向けのダウンロード経路も確認
 await page.evaluate(() => { window.showSaveFilePicker = undefined; });
@@ -197,7 +197,7 @@ await page.click("#save");
 await page.waitForFunction(() => window.__saved);
 const saveOpts = await page.evaluate(() => window.__saveOpts);
 check("保存ダイアログのstartInに元PDFを渡す（同じフォルダが既定）",
-  saveOpts.startInIsOriginal && saveOpts.suggestedName === "sample_黒塗り.pdf",
+  saveOpts.startInIsOriginal && saveOpts.suggestedName === "redact_sample.pdf",
   JSON.stringify(saveOpts));
 
 // 元ファイル自体を選んだ場合: ダイアログで空にされる仕様なので、

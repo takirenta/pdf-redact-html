@@ -20,16 +20,20 @@
   .hint { color: #555; font-size: 13px; margin-left: 8px; }
   #status { color: #2563eb; font-size: 13px; }
   #count { font-size: 13px; color: #555; }
-  #angle-wrap { font-size: 13px; color: #555; display: inline-flex;
+  #deskew-wrap { font-size: 13px; color: #555; display: inline-flex;
                 align-items: center; gap: 4px; }
-  #angle-wrap:has(#angle:disabled) { opacity: .45; }
-  #angle { width: 110px; }
-  #angle-val { min-width: 3.4em; display: inline-block; }
+  #deskew-wrap:has(#deskew:disabled) { opacity: .45; }
+  #deskew { width: 110px; }
+  #deskew-val { min-width: 3.4em; display: inline-block; }
+  #fix-label { font-size: 13px; color: #2563eb; }
   #stage-wrap { flex: 1; min-height: 0; background: #404040;
-                display: flex; align-items: center; justify-content: center;
-                overflow: hidden; }
+                display: flex; overflow: auto; }
   #stage { position: relative; background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,.5);
-           cursor: crosshair; touch-action: none; user-select: none; }
+           cursor: crosshair; touch-action: none; user-select: none;
+           flex: none; margin: auto; }
+  #zoom-label { min-width: 3.4em; display: inline-block; text-align: center;
+                font-size: 13px; color: #555; }
+  #zoom-out, #zoom-in { padding: 6px 10px; }
   #page-img { position: absolute; inset: 0; width: 100%; height: 100%;
               pointer-events: none; }
   #overlay { position: absolute; inset: 0; }
@@ -37,7 +41,7 @@
   .rect.selected { outline: 3px solid red; }
   .draft { position: absolute; border: 2px solid red;
            background: rgba(128,128,128,.5); }
-  #empty { color: #ddd; text-align: center; line-height: 2; }
+  #empty { color: #ddd; text-align: center; line-height: 2; margin: auto; }
   #page-label { min-width: 8em; }
   .license { font-size: 11px; color: #777; margin-left: auto; }
   .license pre { max-height: 40vh; overflow: auto; white-space: pre-wrap;
@@ -49,16 +53,18 @@
   <button id="open">PDFを開く</button>
   <button id="save">保存</button>
   <input id="file" type="file" accept=".pdf,application/pdf" hidden>
-  <label id="angle-wrap">角度 <input id="angle" type="range" min="-10" max="10" step="0.1" value="0" disabled><span id="angle-val">0.0°</span></label>
-  <span class="hint">ドラッグで黒塗り範囲を指定 / クリックで選択して Delete で削除 / ダブルクリックでも削除</span>
+  <label id="deskew-wrap">ページの傾き <input id="deskew" type="range" min="-10" max="10" step="0.1" value="0" disabled><span id="deskew-val">0.0°</span></label>
+  <button id="rot-left">左へ90°</button>
+  <button id="rot-right">右へ90°</button>
+  <span id="fix-label"></span>
+  <button id="zoom-out" disabled>−</button><span id="zoom-label">全体</span><button id="zoom-in" disabled>＋</button><button id="zoom-fit" disabled>全体</button>
+  <span class="hint">ドラッグで黒塗り範囲を指定 / クリックで選択、Delete で削除</span>
   <span id="count"></span>
   <span id="status">起動中…</span>
 </header>
 <div id="stage-wrap">
   <div id="empty">「PDFを開く」を押すか、PDFファイルをここへドラッグ＆ドロップしてください。<br>
-  ファイルはこのパソコンの中だけで処理され、どこにも送信されません。<br>
-  紙をスキャンしたPDFも使えます。指定した範囲の画像ピクセルと文字を削除し、範囲外は残します。<br>
-  保存時は、作成者名などのメタデータや添付ファイルもできるだけ削除します。</div>
+  ファイルはこのパソコンの中だけで処理され、どこにも送信されません。</div>
   <div id="stage" style="display:none">
     <img id="page-img" alt="">
     <div id="overlay"></div>

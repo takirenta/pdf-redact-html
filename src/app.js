@@ -3,6 +3,15 @@
 // PDFの読み込み・表示・黒塗りはすべて MuPDF.js (WebAssembly) が
 // このページの中で処理する。通信は一切しない。
 //
+// 作業の順序は「まずページをまっすぐにする → まっすぐな四角で黒塗り」の2段。
+// ページの直し方はページごとに覚える:
+//   - 細かい傾き（デスキュー）: -10〜+10度を0.1刻みで合わせる
+//   - 90度回転: 横向き印刷をスキャンしたページだけを90度単位で回す
+// 保存時は、直したページの中身（コンテンツ）を行列で回して焼き込み、
+// 90度回転はページの /Rotate に足す。見た目だけ直して保存で戻ることはない。
+// そのうえで黒塗りを軸平行の矩形として applyRedactions するので、
+// 罫線などの線画も含めてデータから消える。
+//
 // 黒塗りは見た目に黒い矩形を重ねるのではなく、保存時に
 // PDFPage.applyRedactions() で該当領域のテキストを物理的に削除し、
 // 画像は黒塗り範囲に覆われたピクセルだけを消去して、黒箱を焼き込む。
@@ -23,7 +32,10 @@ const els = {
   status: $("status"), stageWrap: $("stage-wrap"), stage: $("stage"),
   img: $("page-img"), overlay: $("overlay"), empty: $("empty"),
   count: $("count"),
-  angle: $("angle"), angleVal: $("angle-val"),
+  deskew: $("deskew"), deskewVal: $("deskew-val"),
+  rotLeft: $("rot-left"), rotRight: $("rot-right"), fixLabel: $("fix-label"),
+  zoomOut: $("zoom-out"), zoomIn: $("zoom-in"), zoomFit: $("zoom-fit"),
+  zoomLabel: $("zoom-label"),
 };
 
 let doc = null;            // 表示用ドキュメント（変更しない）
@@ -31,11 +43,18 @@ let originalBytes = null;  // 元PDFのバイト列（保存時はこれを開�
 let originalName = "";
 let originalHandle = null; // 元PDFのFileSystemFileHandle（保存先の既定に使う）
 let pageIndex = 0;
-let redactions = new Map(); // pageIndex -> [[x0,y0,x1,y1,angle], ...] PDF座標
+let redactions = new Map(); // pageIndex -> [[x0,y0,x1,y1], ...] PDF座標（直したあとの座標系）
+let corrections = new Map(); // pageIndex -> {fine, quarter}
+                             // fine: 時計回りの補正角（度）。quarter: 右90度回転の回数 0..3
 let scale = 1;              // 表示px / PDF pt
-let bounds = [0, 0, 0, 0];  // 表示中ページの境界（PDF座標）
+// ズーム: null は「全体」（画面に収まる倍率）。それ以外は段階式の
+// 表示px / PDF pt そのもの（0.5〜3）。ページを切り替えても倍率は保つ。
+const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+let zoom = null;
+let fitScale = 1;           // 「全体」のときの scale（±ボタンの起点）
+let bounds = [0, 0, 0, 0];  // 表示中ページの元の境界（PDF座標）
+let viewBounds = [0, 0, 0, 0]; // 直したあとの表示の境界（矩形の座標系はこちら）
 let selected = -1;          // 選択中の矩形index（表示中ページ）
-let lastAngle = 0;          // 角度スライダーの値（度）。新規の矩形が引き継ぐ
 let imageUrl = null;
 let busy = false;
 
@@ -44,6 +63,14 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 
 function totalRects() {
   let n = 0; for (const v of redactions.values()) n += v.length; return n;
+}
+function correctionOf(idx) {
+  return corrections.get(idx) || { fine: 0, quarter: 0 };
+}
+function hasCorrections() {
+  for (const c of corrections.values())
+    if (c.fine || c.quarter) return true;
+  return false;
 }
 
 // ---------- PDFを開く ----------
@@ -79,8 +106,8 @@ async function loadFile(file, handle = null) {
     if (doc) doc.destroy();
     doc = d; originalBytes = bytes; originalName = file.name || "document.pdf";
     originalHandle = handle;
-    pageIndex = 0; redactions = new Map(); selected = -1;
-    lastAngle = 0;
+    pageIndex = 0; redactions = new Map(); corrections = new Map();
+    selected = -1; zoom = null;
     document.title = "PDF黒塗りツール - " + originalName;
     drawPage();
   } finally { busy = false; setStatus(""); }
@@ -88,35 +115,79 @@ async function loadFile(file, handle = null) {
 
 // ---------- ページ表示 ----------
 
+// 直したあとの見た目を作る。元のページ画像を、ページと同じ大きさの
+// キャンバス（90度回転時は縦横を入れ替えた大きさ）へ、中心まわりに
+// 合計角度だけ回して描く。はみ出した角は切り落とされ、足りない角は
+// 白くなる。これは保存時の焼き込み（中身の回転＋/Rotate）と同じ姿。
+function makeViewImage(pngBytes, pw, ph, corr, rs, done) {
+  if (!corr.fine && !corr.quarter) { done(pngBytes); return; }
+  const url = URL.createObjectURL(new Blob([pngBytes], { type: "image/png" }));
+  const img = new Image();
+  img.onload = () => {
+    const swap = corr.quarter % 2 === 1;
+    const vw = swap ? ph : pw, vh = swap ? pw : ph;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(vw * rs));
+    canvas.height = Math.max(1, Math.round(vh * rs));
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate((corr.quarter * 90 + corr.fine) * Math.PI / 180);
+    ctx.drawImage(img, -img.width / 2, -img.height / 2);
+    URL.revokeObjectURL(url);
+    canvas.toBlob((b) => {
+      if (!b) { done(pngBytes); return; }
+      b.arrayBuffer().then((ab) => done(new Uint8Array(ab)));
+    }, "image/png");
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); done(pngBytes); };
+  img.src = url;
+}
+
 function drawPage() {
   selected = -1;
   if (!doc) {
     els.empty.style.display = ""; els.stage.style.display = "none";
     els.pageLabel.textContent = "PDFを開いてください";
     els.count.textContent = "";
+    syncFixUI();
     return;
   }
+  const corr = correctionOf(pageIndex);
   const page = doc.loadPage(pageIndex);
+  let png;
   try {
     bounds = page.getBounds();
     const pw = bounds[2] - bounds[0], ph = bounds[3] - bounds[1];
+    const swap = corr.quarter % 2 === 1;
+    const vw = swap ? ph : pw, vh = swap ? pw : ph;
+    viewBounds = [bounds[0], bounds[1], bounds[0] + vw, bounds[1] + vh];
     const cw = Math.max(els.stageWrap.clientWidth - 16, 100);
     const ch = Math.max(els.stageWrap.clientHeight - 16, 100);
-    scale = Math.min(cw / pw, ch / ph);
+    fitScale = Math.min(cw / vw, ch / vh);
+    scale = zoom === null ? fitScale : zoom;
     // 表示より細かく描いて、拡大しても粗くならないようにする
     const rs = scale * Math.min(window.devicePixelRatio || 1, 2);
     const pix = page.toPixmap(mupdf.Matrix.scale(rs, rs),
       mupdf.ColorSpace.DeviceRGB, false);
-    const png = pix.asPNG().slice();
+    png = pix.asPNG().slice();
     pix.destroy();
-    if (imageUrl) URL.revokeObjectURL(imageUrl);
-    imageUrl = URL.createObjectURL(new Blob([png], { type: "image/png" }));
-    els.img.src = imageUrl;
-    els.stage.style.width = (pw * scale) + "px";
-    els.stage.style.height = (ph * scale) + "px";
+    els.stage.style.width = (vw * scale) + "px";
+    els.stage.style.height = (vh * scale) + "px";
+    const myPage = pageIndex, myCorr = { ...corr };
+    makeViewImage(png, pw, ph, myCorr, rs, (bytes) => {
+      // 描いている間にページや補正が変わっていたら捨てる
+      if (!doc || pageIndex !== myPage) return;
+      const now = correctionOf(pageIndex);
+      if (now.fine !== myCorr.fine || now.quarter !== myCorr.quarter) return;
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      imageUrl = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+      els.img.src = imageUrl;
+    });
   } finally { page.destroy(); }
   els.empty.style.display = "none"; els.stage.style.display = "";
   els.pageLabel.textContent = `${pageIndex + 1} / ${doc.countPages()} ページ`;
+  syncFixUI();
   drawRects();
 }
 
@@ -126,31 +197,84 @@ function drawRects() {
   rects.forEach((r, i) => {
     const d = document.createElement("div");
     d.className = "rect" + (i === selected ? " selected" : "");
-    d.style.left = ((r[0] - bounds[0]) * scale) + "px";
-    d.style.top = ((r[1] - bounds[1]) * scale) + "px";
+    d.style.left = ((r[0] - viewBounds[0]) * scale) + "px";
+    d.style.top = ((r[1] - viewBounds[1]) * scale) + "px";
     d.style.width = ((r[2] - r[0]) * scale) + "px";
     d.style.height = ((r[3] - r[1]) * scale) + "px";
-    // 回転は表示だけ。left/top/width/height は回転前の矩形。
-    // transform-origin は既定の中央なので、中心まわりに回る。
-    if (r[4]) d.style.transform = `rotate(${r[4]}deg)`;
     els.overlay.appendChild(d);
   });
-  syncAngleUI(rects);
   const n = totalRects();
-  const sel = selected >= 0 ? rects[selected] : null;
-  els.count.textContent = !n ? ""
-    : sel ? `黒塗り ${n} か所（選択中 ${(sel[4] || 0).toFixed(1)}°）`
-    : `黒塗り ${n} か所`;
+  els.count.textContent = !n ? "" : `黒塗り ${n} か所`;
 }
 
-// 角度スライダーは、矩形を選んでいるときだけ有効。
-// 未選択のときは最後に使った角度を表示する。
-function syncAngleUI(rects) {
-  const r = selected >= 0 ? rects[selected] : null;
-  const deg = r ? (r[4] || 0) : lastAngle;
-  els.angle.disabled = !r;
-  els.angle.value = String(deg);
-  els.angleVal.textContent = deg.toFixed(1) + "°";
+// ページの直しUI（傾きスライダーと回転ボタン）は表示中ページの補正を出す。
+function syncFixUI() {
+  const c = correctionOf(pageIndex);
+  const has = !!doc;
+  els.deskew.disabled = !has;
+  els.rotLeft.disabled = !has;
+  els.rotRight.disabled = !has;
+  els.deskew.value = String(c.fine);
+  els.deskewVal.textContent = c.fine.toFixed(1) + "°";
+  els.fixLabel.textContent = !has ? ""
+    : c.quarter ? `このページ: 右へ${c.quarter * 90}°回転中`
+    : "";
+  syncZoomUI();
+}
+
+// ズーム操作（−／＋／全体）。拡大したときはステージ領域が
+// スクロールするので、見たい所はスクロールバーやホイールで動かす。
+// 黒塗りのドラッグ描画はステージ上の操作のまま変えない。
+function syncZoomUI() {
+  const has = !!doc;
+  const cur = zoom === null ? fitScale : zoom;
+  els.zoomLabel.textContent = zoom === null ? "全体"
+    : Math.round(zoom * 100) + "%";
+  els.zoomIn.disabled = !has || !ZOOM_STEPS.some((s) => s > cur + 1e-9);
+  els.zoomOut.disabled = !has || !ZOOM_STEPS.some((s) => s < cur - 1e-9);
+  els.zoomFit.disabled = !has || zoom === null;
+}
+
+function setZoom(next) {
+  if (!doc || next === zoom) return;
+  // 画面の中心に見えている場所が、倍率を変えてもだいたい保たれるように
+  const wrap = els.stageWrap;
+  const fx = wrap.scrollWidth > 0
+    ? (wrap.scrollLeft + wrap.clientWidth / 2) / wrap.scrollWidth : 0.5;
+  const fy = wrap.scrollHeight > 0
+    ? (wrap.scrollTop + wrap.clientHeight / 2) / wrap.scrollHeight : 0.5;
+  zoom = next;
+  drawPage();
+  requestAnimationFrame(() => {
+    wrap.scrollLeft = fx * wrap.scrollWidth - wrap.clientWidth / 2;
+    wrap.scrollTop = fy * wrap.scrollHeight - wrap.clientHeight / 2;
+  });
+}
+
+els.zoomIn.addEventListener("click", () => {
+  const cur = zoom === null ? fitScale : zoom;
+  const next = ZOOM_STEPS.find((s) => s > cur + 1e-9);
+  if (next !== undefined) setZoom(next);
+});
+els.zoomOut.addEventListener("click", () => {
+  const cur = zoom === null ? fitScale : zoom;
+  const prev = [...ZOOM_STEPS].reverse().find((s) => s < cur - 1e-9);
+  if (prev !== undefined) setZoom(prev);
+});
+els.zoomFit.addEventListener("click", () => setZoom(null));
+
+// 補正を変えると、そのページに置いた黒塗り範囲は座標がずれて
+// 隠したい場所を外す恐れがあるので、そのページの分だけ消す。
+function setCorrection(idx, corr) {
+  const old = correctionOf(idx);
+  if (old.fine === corr.fine && old.quarter === corr.quarter) return;
+  if (corr.fine || corr.quarter) corrections.set(idx, { ...corr });
+  else corrections.delete(idx);
+  if (redactions.has(idx)) {
+    redactions.delete(idx);
+    if (idx === pageIndex) selected = -1;
+    setStatus("ページの直し方を変えたので、このページの黒塗り範囲は消しました。先にページを直してから範囲を指定してください。");
+  }
 }
 
 function prevPage() { if (doc && pageIndex > 0) { pageIndex--; drawPage(); } }
@@ -170,18 +294,11 @@ function stagePos(e) {
 
 function rectAt(x, y) {
   const rects = redactions.get(pageIndex) || [];
-  const px = bounds[0] + x / scale, py = bounds[1] + y / scale;
+  const px = viewBounds[0] + x / scale, py = viewBounds[1] + y / scale;
   for (let i = rects.length - 1; i >= 0; i--) {
     const r = rects[i];
-    // クリック点を矩形の中心まわりに -angle 回転してから、
-    // 軸平行の範囲で判定する。
-    const cx = (r[0] + r[2]) / 2, cy = (r[1] + r[3]) / 2;
-    const t = -(r[4] || 0) * Math.PI / 180;
-    const dx = px - cx, dy = py - cy;
-    const qx = cx + dx * Math.cos(t) - dy * Math.sin(t);
-    const qy = cy + dx * Math.sin(t) + dy * Math.cos(t);
-    if (qx >= r[0] - 2 / scale && qx <= r[2] + 2 / scale &&
-        qy >= r[1] - 2 / scale && qy <= r[3] + 2 / scale) return i;
+    if (px >= r[0] - 2 / scale && px <= r[2] + 2 / scale &&
+        py >= r[1] - 2 / scale && py <= r[3] + 2 / scale) return i;
   }
   return -1;
 }
@@ -196,7 +313,7 @@ function deleteRect(i) {
 
 els.stage.addEventListener("pointerdown", (e) => {
   if (!doc || e.button !== 0) return;
-  // ページをクリックしたら、ヘッダーの入力欄（角度スライダー）から
+  // ページをクリックしたら、ヘッダーの入力欄（傾きスライダー）から
   // フォーカスを外す。スライダーにフォーカスが残ったままだと、
   // Delete や ← / → がページではなくスライダーの操作になってしまう。
   const ae = document.activeElement;
@@ -222,8 +339,6 @@ els.stage.addEventListener("pointermove", (e) => {
   d.style.top = Math.min(drag.y, y) + "px";
   d.style.width = Math.abs(x - drag.x) + "px";
   d.style.height = Math.abs(y - drag.y) + "px";
-  // 離す前から回った見た目にする（新規の矩形は lastAngle を引き継ぐ）
-  if (lastAngle) d.style.transform = `rotate(${lastAngle}deg)`;
 });
 
 els.stage.addEventListener("pointerup", (e) => {
@@ -246,15 +361,13 @@ els.stage.addEventListener("pointerup", (e) => {
   let x0 = Math.min(d.x, x), x1 = Math.max(d.x, x);
   let y0 = Math.min(d.y, y), y1 = Math.max(d.y, y);
   if (x1 - x0 < 3 || y1 - y0 < 3) return;
-  // PDF座標へ変換し、ページ内へ切り詰める。角度を付けている場合は、
-  // 回転後の外接矩形がページから出ないよう中心を保って縮める。
-  const r = fitRotated([
-    Math.max(bounds[0] + x0 / scale, bounds[0]),
-    Math.max(bounds[1] + y0 / scale, bounds[1]),
-    Math.min(bounds[0] + x1 / scale, bounds[2]),
-    Math.min(bounds[1] + y1 / scale, bounds[3]),
-    lastAngle,
-  ]);
+  // PDF座標（直したあとのページの座標系）へ変換し、ページ内へ切り詰める
+  const r = [
+    Math.max(viewBounds[0] + x0 / scale, viewBounds[0]),
+    Math.max(viewBounds[1] + y0 / scale, viewBounds[1]),
+    Math.min(viewBounds[0] + x1 / scale, viewBounds[2]),
+    Math.min(viewBounds[1] + y1 / scale, viewBounds[3]),
+  ];
   if (r[2] <= r[0] || r[3] <= r[1]) return;
   if (!redactions.has(pageIndex)) redactions.set(pageIndex, []);
   redactions.get(pageIndex).push(r);
@@ -268,17 +381,27 @@ els.stage.addEventListener("dblclick", (e) => {
   deleteRect(rectAt(x, y));
 });
 
-els.angle.addEventListener("input", () => {
-  const deg = Number(els.angle.value) || 0;
-  lastAngle = deg;
-  const rects = redactions.get(pageIndex) || [];
-  if (selected >= 0 && rects[selected]) {
-    rects[selected][4] = deg;
-    // 回転してページの外へ出る分は、中心を保って縮める
-    const fit = fitRotated(rects[selected]);
-    for (let i = 0; i < 4; i++) rects[selected][i] = fit[i];
-  }
-  drawRects();
+els.deskew.addEventListener("input", () => {
+  if (!doc) return;
+  const deg = Number(els.deskew.value) || 0;
+  const c = correctionOf(pageIndex);
+  setCorrection(pageIndex, { fine: deg, quarter: c.quarter });
+  drawPage();
+});
+
+els.rotRight.addEventListener("click", () => {
+  if (!doc) return;
+  const c = correctionOf(pageIndex);
+  setCorrection(pageIndex,
+    { fine: c.fine, quarter: (c.quarter + 1) % 4 });
+  drawPage();
+});
+els.rotLeft.addEventListener("click", () => {
+  if (!doc) return;
+  const c = correctionOf(pageIndex);
+  setCorrection(pageIndex,
+    { fine: c.fine, quarter: (c.quarter + 3) % 4 });
+  drawPage();
 });
 
 // ---------- 保存 ----------
@@ -378,75 +501,98 @@ function scrubMetadata(out) {
   }
 }
 
-// 回転した矩形の四隅を、中心まわりに回転して返す
-// （画面上で時計回りが正、y-down のページ座標）。
-function rotatedCorners(r) {
-  const [x0, y0, x1, y1] = r;
-  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-  const t = (r[4] || 0) * Math.PI / 180;
-  const cos = Math.cos(t), sin = Math.sin(t);
-  return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => {
-    const dx = x - cx, dy = y - cy;
-    return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
-  });
-}
+// ---------- ページの直しを保存へ焼き込む ----------
 
-// 回転した矩形を、細い軸平行の矩形（スラブ）の列に分解する。
-// MuPDF は黒塗りを軸平行の矩形として処理し、QuadPoints は使わないので、
-// 回転したままの注釈では狙った形にならない。ページ座標の y 方向に
-// 1pt 以下の帯に切り、帯ごとに回転矩形が含む x 範囲を出して覆う。
-// x 範囲は帯の中にある多角形（辺と帯の交点、帯に含まれる頂点）の
-// x の最小・最大なので、回転矩形を必ず覆う（外には少し広めに出る）。
-function rotatedSlabs(r) {
-  const corners = rotatedCorners(r);
-  const ymin = Math.min(...corners.map((c) => c[1]));
-  const ymax = Math.max(...corners.map((c) => c[1]));
-  const n = Math.min(64, Math.max(1, Math.ceil(ymax - ymin)));
-  const slabs = [];
-  for (let i = 0; i < n; i++) {
-    const ya = ymin + (ymax - ymin) * i / n;
-    const yb = ymin + (ymax - ymin) * (i + 1) / n;
-    const xs = [];
-    for (const [x, y] of corners)
-      if (y >= ya - 1e-9 && y <= yb + 1e-9) xs.push(x);
-    for (let k = 0; k < 4; k++) {
-      const [ax, ay] = corners[k], [bx, by] = corners[(k + 1) % 4];
-      if (Math.abs(by - ay) < 1e-12) continue;
-      for (const yy of [ya, yb]) {
-        const s = (yy - ay) / (by - ay);
-        if (s >= 0 && s <= 1) xs.push(ax + s * (bx - ax));
-      }
-    }
-    if (!xs.length) continue;
-    slabs.push([Math.min(...xs), ya, Math.max(...xs), yb]);
+// ページの見える範囲（CropBox、無ければMediaBox）を PDF の素の座標
+// （左下原点・y上向き）で返す。継承も見る。
+function pageBoxNative(pageObj, key) {
+  const box = resolveObj(pageObj.getInheritable(key));
+  if (!box || !box.isArray() || box.length < 4) return null;
+  const v = [];
+  for (let i = 0; i < 4; i++) {
+    const n = resolveObj(box.get(i));
+    if (!n || !n.isNumber()) return null;
+    v.push(n.asNumber());
   }
-  return slabs;
+  return v;
 }
 
-function redactRects(r) {
-  if (Math.abs(r[4] || 0) < 1e-9) return [[r[0], r[1], r[2], r[3]]];
-  return rotatedSlabs(r);
+// 細かい傾き: ページの中身全体を、中心まわりに回す行列で包む。
+// PDF素の座標では、画面で時計回りに θ 回すのは角度 -θ の行列になる
+// （実測で確認済み: 素の角度 +10 の行列で、見た目は反時計回りに10度回る）。
+// ページの大きさは変えないので、回した分だけ角が少し欠け、
+// 反対側の角には白い三角が出る（プレビューと同じ姿になる）。
+// 回す前に、もともと見えていた範囲（CropBox、無ければMediaBox）で
+// 切り取る（re W n）。切り取らずに回すと、ページの外に隠れていた
+// 部分（はみ出した画像の端やページ外の文字・図形）が回転で
+// 白い三角の領域へ入り、保存後に見えるようになってしまうため。
+// 切り取りの矩形は、回転の行列（cm）を入れた後に、元の範囲の
+// 座標のまま指定する。PDFの切り取り範囲は指定した時点の座標系で
+// 固定されるので、これで切り取り範囲ごと中身と一緒に回り、
+// もともと見えていた部分だけが回って出てくる。cm より前に
+// 指定すると切り取り範囲はページの枠に固定され、効果が無い
+// （実測で確認済み）。見えていた内容の見た目や白い三角の
+// 出方は変わらない。
+function applyFineAngle(out, pageObj, fine) {
+  const box = pageBoxNative(pageObj, "CropBox") ||
+              pageBoxNative(pageObj, "MediaBox");
+  if (!box) return;
+  const cx = (box[0] + box[2]) / 2, cy = (box[1] + box[3]) / 2;
+  const a = -fine * Math.PI / 180;
+  const cos = Math.cos(a), sin = Math.sin(a);
+  const e = cx - cos * cx + sin * cy;
+  const f = cy - sin * cx - cos * cy;
+  const num = (n) => {
+    const s = n.toFixed(6).replace(/0+$/, "").replace(/\.$/, ".0");
+    return s;
+  };
+  // 中身のストリームを全部つなぎ、行列で包んだ新しいストリームにする。
+  // ストリームは resolve せず間接参照のまま読む（resolve すると
+  // MuPDF.js ではストリームとして読めなくなることを実測で確認済み）。
+  const cont = pageObj.get("Contents");
+  if (!cont || cont.isNull()) return;
+  const rc = resolveObj(cont);
+  const parts = [];
+  const enc = new TextEncoder();
+  if (rc && rc.isArray()) {
+    for (let i = 0; i < rc.length; i++)
+      parts.push(rc.get(i).readStream().asUint8Array().slice());
+  } else {
+    parts.push(cont.readStream().asUint8Array().slice());
+  }
+  let total = 0; for (const p of parts) total += p.length;
+  const clip = `${num(box[0])} ${num(box[1])} ${num(box[2] - box[0])} ` +
+    `${num(box[3] - box[1])} re W n\n`;
+  const pre = enc.encode(
+    `q ${num(cos)} ${num(sin)} ${num(-sin)} ${num(cos)} ${num(e)} ${num(f)} cm ${clip}`);
+  const post = enc.encode("\nQ\n");
+  const merged = new Uint8Array(pre.length + total + post.length);
+  merged.set(pre, 0);
+  let off = pre.length;
+  for (const p of parts) { merged.set(p, off); off += p.length; }
+  merged.set(post, off);
+  const streamObj = out.addStream(merged, out.newDictionary());
+  pageObj.put("Contents", streamObj);
 }
 
-// 角度を付けて回転したあとの外接矩形がページの外へ出る場合は、
-// 中心を保ったまま縮めてページ内に収める。角度0なら何もしない。
-function fitRotated(r) {
-  const deg = r[4] || 0;
-  if (Math.abs(deg) < 1e-9) return r;
-  const [x0, y0, x1, y1] = r;
-  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-  const hw = (x1 - x0) / 2, hh = (y1 - y0) / 2;
-  const t = deg * Math.PI / 180;
-  // 外接矩形の半幅・半高（角度の正負によらず同じ式になるよう絶対値を取る）
-  const bw = hw * Math.abs(Math.cos(t)) + hh * Math.abs(Math.sin(t));
-  const bh = hw * Math.abs(Math.sin(t)) + hh * Math.abs(Math.cos(t));
-  const availW = Math.min(cx - bounds[0], bounds[2] - cx);
-  const availH = Math.min(cy - bounds[1], bounds[3] - cy);
-  // 幅・高さが0の矩形や、中心がページの外にある矩形では何もしない
-  if (!(bw > 0) || !(bh > 0) || !(availW > 0) || !(availH > 0)) return r;
-  const s = Math.min(1, availW / bw, availH / bh);
-  if (!(s < 1)) return r;
-  return [cx - hw * s, cy - hh * s, cx + hw * s, cy + hh * s, deg];
+// 直したページを先に焼き込んでから、黒塗りをかける。
+// 90度回転は /Rotate へ足す（/Rotate は90度単位しか持てないが、
+// 90度回転そのものはそれで正確に表せる）。/Rotate はページの
+// 見える範囲（CropBox）ごと回すので、ページ外の隠れた部分が
+// 見えるようになることはなく、切り取りは要らない（実測済み）。
+function applyCorrections(out) {
+  for (const [idx, c] of corrections) {
+    if (!c.fine && !c.quarter) continue;
+    const pageObj = resolveObj(out.findPage(idx));
+    if (!pageObj || !pageObj.isDictionary()) continue;
+    if (c.fine) applyFineAngle(out, pageObj, c.fine);
+    if (c.quarter) {
+      const curObj = resolveObj(pageObj.getInheritable("Rotate"));
+      const cur = curObj && curObj.isNumber() ? curObj.asNumber() : 0;
+      const next = (((cur + c.quarter * 90) % 360) + 360) % 360;
+      pageObj.put("Rotate", out.newInteger(next));
+    }
+  }
 }
 
 function addRedactAnnot(page, rect) {
@@ -461,12 +607,14 @@ function makeRedactedBytes() {
   // 元ファイルも変更されない。
   const out = openBytes(originalBytes);
   try {
+    // 先にページの直しを焼き込む。こうすると、このあと loadPage する
+    // ページの座標系が、画面で見ている直したあとの姿と一致する。
+    applyCorrections(out);
     for (const [idx, rects] of redactions) {
       if (!rects.length) continue;
       const page = out.loadPage(idx);
       try {
-        for (const r of rects)
-          for (const s of redactRects(r)) addRedactAnnot(page, s);
+        for (const r of rects) addRedactAnnot(page, [r[0], r[1], r[2], r[3]]);
         // 黒箱あり／画像は覆われたピクセルだけ消去／線画は覆われたもの／文字削除
         page.applyRedactions(true,
           mupdf.PDFPage.REDACT_IMAGE_PIXELS,
@@ -485,10 +633,10 @@ function makeRedactedBytes() {
 async function save() {
   if (busy) return;
   if (!doc) { alert("先に PDF を開いてください。"); return; }
-  if (!totalRects() &&
+  if (!totalRects() && !hasCorrections() &&
       !confirm("黒塗り範囲が指定されていません。\nこのまま黒塗りなしの PDF を保存しますか？")) return;
   const base = originalName.replace(/\.pdf$/i, "");
-  let name = base + "_黒塗り.pdf";
+  let name = "redact_" + base + ".pdf";
   if (!confirm(`黒塗りを適用した PDF を保存しますか？\n\n${name}\n（元のファイルとは別の名前で保存してください。メタデータも削除されます）`)) return;
   busy = true; setStatus("黒塗りを適用中…"); await tick();
   try {
@@ -574,7 +722,7 @@ els.next.addEventListener("click", nextPage);
 
 document.addEventListener("keydown", (e) => {
   const t = e.target;
-  // 入力欄（角度スライダーなど）にフォーカスがあるときは、
+  // 入力欄（傾きスライダーなど）にフォーカスがあるときは、
   // その要素の操作を邪魔しないよう Delete/←/→ を無視する。
   // ファイルを開く・保存は入力中でも使えるように残す。
   const inField = !!(t && (t.isContentEditable ||
@@ -650,11 +798,19 @@ window.__redactTest = {
     loaded: !!doc, pageIndex,
     pages: doc ? doc.countPages() : 0,
     rects: [...redactions].map(([k, v]) => [k, v.map((r) => [...r])]),
-    scale, bounds: [...bounds],
+    fixes: [...corrections].map(([k, v]) => [k, { ...v }]),
+    scale, bounds: [...viewBounds],
+    zoom: zoom === null ? "fit" : zoom, fitScale,
   }),
   setRects: (entries) => {
-    redactions = new Map(entries.map(([k, v]) => [k, v.map((r) => [...r])]));
+    redactions = new Map(entries.map(([k, v]) =>
+      [k, v.map((r) => [r[0], r[1], r[2], r[3]])]));
     drawRects();
   },
+  setCorrection: (idx, fine, quarter) => {
+    setCorrection(idx, { fine: fine || 0, quarter: quarter || 0 });
+    if (idx === pageIndex) drawPage();
+  },
   goto: (i) => { pageIndex = i; drawPage(); },
+  setZoom: (z) => setZoom(z === null || z === "fit" ? null : z),
 };

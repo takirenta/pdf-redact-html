@@ -37,20 +37,13 @@ await page.evaluate(() => document.getElementById("save").focus());
 await page.keyboard.press("Shift+Space");
 check("保存ボタンにフォーカス時もスペースはページ移動のみ", (await state()).pageIndex === 1, `=${(await state()).pageIndex}`);
 
-// 角度スライダーにフォーカスがあるときはスペースでページを動かさない
-// （スライダー自体の操作を邪魔しない既存ルールの確認。矩形未選択では disabled のため、
-//   矩形を作って選択してからフォーカスする）
+// 傾きスライダーにフォーカスがあるときはスペースでページを動かさない
+// （スライダー自体の操作を邪魔しない既存ルールの確認。傾きスライダーは
+//   PDFを開けば使える）
 {
-  const s = await state();
-  const box = await page.locator("#stage").boundingBox();
-  const X = (x) => box.x + (x - s.bounds[0]) * s.scale;
-  const Y = (y) => box.y + (y - s.bounds[1]) * s.scale;
-  await page.mouse.move(X(40), Y(140)); await page.mouse.down();
-  await page.mouse.move(X(300), Y(200), { steps: 5 }); await page.mouse.up();
-  await page.mouse.click(X(150), Y(170));
-  const angleEnabled = await page.evaluate(() => !document.getElementById("angle").disabled);
-  check("矩形選択で角度スライダーが有効", angleEnabled);
-  await page.evaluate(() => document.getElementById("angle").focus());
+  const deskewEnabled = await page.evaluate(() => !document.getElementById("deskew").disabled);
+  check("読み込み後は傾きスライダーが有効", deskewEnabled);
+  await page.evaluate(() => document.getElementById("deskew").focus());
   const focused = await page.evaluate(() => document.activeElement.id);
   await page.keyboard.press("Space");
   check("入力欄フォーカス時はスペースでページ移動しない", (await state()).pageIndex === 1, `=${(await state()).pageIndex} focus=${focused}`);
