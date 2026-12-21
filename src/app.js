@@ -32,7 +32,7 @@ const els = {
   status: $("status"), stageWrap: $("stage-wrap"), stage: $("stage"),
   img: $("page-img"), overlay: $("overlay"), empty: $("empty"),
   count: $("count"),
-  deskew: $("deskew"), deskewVal: $("deskew-val"),
+  deskew: $("deskew"), deskewVal: $("deskew-val"), deskewZero: $("deskew-zero"),
   rotLeft: $("rot-left"), rotRight: $("rot-right"), fixLabel: $("fix-label"),
   zoomOut: $("zoom-out"), zoomIn: $("zoom-in"), zoomFit: $("zoom-fit"),
   zoomLabel: $("zoom-label"),
@@ -212,6 +212,7 @@ function syncFixUI() {
   const c = correctionOf(pageIndex);
   const has = !!doc;
   els.deskew.disabled = !has;
+  els.deskewZero.disabled = !has;
   els.rotLeft.disabled = !has;
   els.rotRight.disabled = !has;
   els.deskew.value = String(c.fine);
@@ -383,9 +384,17 @@ els.stage.addEventListener("dblclick", (e) => {
 
 els.deskew.addEventListener("input", () => {
   if (!doc) return;
-  const deg = Number(els.deskew.value) || 0;
+  let deg = Number(els.deskew.value) || 0;
+  if (Math.abs(deg) <= 0.2) { deg = 0; els.deskew.value = "0"; } // 0付近は吸着
   const c = correctionOf(pageIndex);
   setCorrection(pageIndex, { fine: deg, quarter: c.quarter });
+  drawPage();
+});
+
+els.deskewZero.addEventListener("click", () => {
+  if (!doc) return;
+  const c = correctionOf(pageIndex);
+  setCorrection(pageIndex, { fine: 0, quarter: c.quarter });
   drawPage();
 });
 
