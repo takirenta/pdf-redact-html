@@ -31,12 +31,13 @@ const zoomLabel = () => page.textContent("#zoom-label");
 
 async function installSavePicker() {
   await page.evaluate(() => {
-    window.__saved = null;
+    window.__saved = null; window.__savedAll = [];
     window.showSaveFilePicker = async (opts) => ({
       name: opts.suggestedName,
       createWritable: async () => ({
-        write: async (b) => { window.__saved =
-          { name: opts.suggestedName, bytes: [...b] }; },
+        write: async (b) => { const s =
+          { name: opts.suggestedName, bytes: [...b] };
+          window.__saved = s; window.__savedAll.push(s); },
         close: async () => {},
       }),
     });
@@ -45,8 +46,9 @@ async function installSavePicker() {
 async function saveTo(path) {
   await installSavePicker();
   await page.click("#save");
-  await page.waitForFunction(() => window.__saved);
-  const out = await page.evaluate(() => window.__saved);
+  // 矩形があるときは黒塗り版＋確認用の2つが出る。黒塗り版は1つ目。
+  await page.waitForFunction(() => window.__savedAll && window.__savedAll.length >= 1);
+  const out = await page.evaluate(() => window.__savedAll[0]);
   writeFileSync(path, Buffer.from(out.bytes));
 }
 // 指定したPDF座標（直したあとの座標系）が画面中央に来るようスクロールし、

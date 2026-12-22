@@ -12,6 +12,13 @@
 // そのうえで黒塗りを軸平行の矩形として applyRedactions するので、
 // 罫線などの線画も含めてデータから消える。
 //
+// 保存は2ファイル同時に出す:
+//   1. 黒塗り版 redact_<元名>.pdf … 下記のとおり物理的に削除した提出用
+//   2. 確認用   redact_<元名>_check.pdf … 同じ範囲を半透明の黄色
+//      マーカー（Square注釈）で示しただけの起案・内部確認用。
+//      下の文字も画像もデータごと残っているので、透けて見える。
+//      内部確認専用で、外部に出してはいけない（保存時の確認にも明記）。
+//
 // 黒塗りは見た目に黒い矩形を重ねるのではなく、保存時に
 // PDFPage.applyRedactions() で該当領域のテキストを物理的に削除し、
 // 画像は黒塗り範囲に覆われたピクセルだけを消去して、黒箱を焼き込む。
@@ -611,6 +618,141 @@ function addRedactAnnot(page, rect) {
   a.destroy();
 }
 
+// 確認用の透かし画像（ページ全面・透明PNG）を Canvas で作る。
+// ページ中央に斜めに薄く「確認用」を1つだけ＋右上に小さくラベル。
+// 文字はブラウザ側のフォントで描くので日本語でも化けない。
+// 注釈ではなく本文の画像として焼き込むのは、注釈だとビューアの
+// 設定で消せたり印刷に出なかったりして、注意喚起にならないため。
+function makeWatermarkPNG(wpt, hpt) {
+  return new Promise((done) => {
+    const S = 2; // 144dpi相当
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(wpt * S));
+    canvas.height = Math.max(1, Math.round(hpt * S));
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    // ページ中央に1つだけ、斜めに薄く
+    ctx.save();
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate(-30 * Math.PI / 180);
+    const fs = Math.min(wpt, hpt) * 0.16 * S;
+    ctx.font = `bold ${fs}px "Yu Gothic UI", "Hiragino Sans", sans-serif`;
+    ctx.fillStyle = "rgba(204, 0, 0, 0.07)";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("確認用", 0, 0);
+    ctx.restore();
+    // 右上に小さく「確認用・提出不可」
+    ctx.font = `bold ${11 * S}px "Yu Gothic UI", "Hiragino Sans", sans-serif`;
+    ctx.fillStyle = "rgba(204, 0, 0, 0.65)";
+    ctx.textAlign = "right"; ctx.textBaseline = "top";
+    ctx.fillText("確認用・提出不可", canvas.width - 10 * S, 8 * S);
+    canvas.toBlob((b) => {
+      if (!b) { done(null); return; }
+      b.arrayBuffer().then((ab) => done(new Uint8Array(ab)));
+    }, "image/png");
+  });
+}
+
+// 表示中ドキュメントのページ寸法ごとに透かし画像を用意する
+async function buildWatermarks() {
+  const map = new Map();
+  for (let i = 0; i < doc.countPages(); i++) {
+    const page = doc.loadPage(i);
+    try {
+      const b = page.getBounds();
+      const key = `${b[2] - b[0]}x${b[3] - b[1]}`;
+      if (!map.has(key))
+        map.set(key, await makeWatermarkPNG(b[2] - b[0], b[3] - b[1]));
+    } finally { page.destroy(); }
+  }
+  return map;
+}
+
+// 透かし画像をページの本文（コンテンツ）の最後に描く。
+// ページの直しの回転ラッパーの外側に足すので、透かしはページの
+// 枠に対してまっすぐ（斜め模様は画像自体の中）になる。
+function stampWatermark(out, pageObj, png) {
+  const box = pageBoxNative(pageObj, "CropBox") ||
+              pageBoxNative(pageObj, "MediaBox");
+  if (!box || !png) return;
+  const img = new mupdf.Image(png);
+  const ref = out.addImage(img);
+  img.destroy();
+  let res = resolveObj(pageObj.get("Resources"));
+  if (!res || !res.isDictionary()) {
+    res = out.newDictionary();
+    pageObj.put("Resources", res);
+  }
+  let xo = resolveObj(res.get("XObject"));
+  if (!xo || !xo.isDictionary()) {
+    xo = out.newDictionary();
+    res.put("XObject", xo);
+  }
+  xo.put("WmImg", ref);
+  const w = box[2] - box[0], h = box[3] - box[1];
+  const num = (n) => n.toFixed(4).replace(/0+$/, "").replace(/\.$/, ".0");
+  const stream = out.addStream(new TextEncoder().encode(
+    `q ${num(w)} 0 0 ${num(h)} ${num(box[0])} ${num(box[1])} cm /WmImg Do Q\n`),
+    out.newDictionary());
+  const cont = pageObj.get("Contents");
+  const rc = resolveObj(cont);
+  if (rc && rc.isArray()) {
+    rc.push(stream);
+  } else if (cont && !cont.isNull()) {
+    const arr = out.newArray();
+    arr.push(cont);
+    arr.push(stream);
+    pageObj.put("Contents", arr);
+  } else {
+    pageObj.put("Contents", stream);
+  }
+}
+
+// 確認用（黄色マーカー版）を作る。ページの直しは黒塗り版と同じに
+// 焼き込むが、範囲には黒塗りをかけず、半透明の黄色マーカー注釈を
+// 置くだけにする。下の文字・画像はデータごと残るので、受け取った
+// 人は透かして中身を確認できる。逆に言えば中身は消えていないので、
+// このファイルは内部確認専用。
+// あわせて全ページ中央に「確認用」の透かしを薄く焼き込む。
+function makeReviewBytes(watermarks) {
+  const out = openBytes(originalBytes);
+  try {
+    applyCorrections(out);
+    for (const [idx, rects] of redactions) {
+      if (!rects.length) continue;
+      const page = out.loadPage(idx);
+      try {
+        for (const r of rects) {
+          const a = page.createAnnotation("Square");
+          a.setRect([r[0], r[1], r[2], r[3]]);
+          a.setInteriorColor([1, 1, 0]); // 中は黄色
+          a.setColor([0.85, 0.65, 0]);    // 枠は濃い黄色
+          a.setBorderWidth(1.5);
+          a.setOpacity(0.45);            // 半透明で下が透ける
+          a.update();
+          a.destroy();
+        }
+      } finally { page.destroy(); }
+    }
+    if (watermarks) {
+      for (let i = 0; i < out.countPages(); i++) {
+        const pageObj = resolveObj(out.findPage(i));
+        if (!pageObj || !pageObj.isDictionary()) continue;
+        const box = pageBoxNative(pageObj, "CropBox") ||
+                    pageBoxNative(pageObj, "MediaBox");
+        if (!box) continue;
+        stampWatermark(out, pageObj,
+          watermarks.get(`${box[2] - box[0]}x${box[3] - box[1]}`));
+      }
+    }
+    scrubMetadata(out);
+    const buf = out.saveToBuffer("garbage=4,compress");
+    const bytes = buf.asUint8Array().slice();
+    buf.destroy();
+    return bytes;
+  } finally { out.destroy(); }
+}
+
 function makeRedactedBytes() {
   // 元のバイト列を開き直して処理する。表示中のドキュメントも
   // 元ファイルも変更されない。
@@ -639,59 +781,95 @@ function makeRedactedBytes() {
   } finally { out.destroy(); }
 }
 
+function downloadBytes(name, bytes) {
+  const url = URL.createObjectURL(
+    new Blob([bytes], { type: "application/pdf" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+// 1ファイルを保存する。guards は「選んではいけない既存ファイル」の
+// 一覧（{handle, restore, what}）。保存ダイアログは選ばれた既存
+// ファイルをその場で空にする仕様なので、guard と同じファイルが
+// 選ばれたら restore の内容を書き戻してから断る。
+// 戻り値: {kind: "picker"|"download"|"abort"|"forbidden", name, handle?, guard?}
+async function saveOne(name, bytes, guards) {
+  let handle = null;
+  if (window.showSaveFilePicker) {
+    try {
+      const opts = {
+        suggestedName: name,
+        types: [{ description: "PDFファイル",
+                  accept: { "application/pdf": [".pdf"] } }],
+      };
+      // 元PDFのハンドルがあれば、そのフォルダから開く
+      if (originalHandle) opts.startIn = originalHandle;
+      handle = await window.showSaveFilePicker(opts);
+      name = handle.name || name;
+    } catch (e) {
+      if (e && e.name === "AbortError") return { kind: "abort", name };
+      handle = null; // 使えなければダウンロードへ（2つ目の保存で
+                     // ユーザー操作の有効期限が切れた場合もここへ落ちる）
+    }
+  }
+  if (!handle) { downloadBytes(name, bytes); return { kind: "download", name }; }
+  for (const g of guards) {
+    if (g.handle && handle.isSameEntry &&
+        await handle.isSameEntry(g.handle)) {
+      const w = await handle.createWritable();
+      await w.write(g.restore); await w.close();
+      return { kind: "forbidden", name, guard: g };
+    }
+  }
+  const w = await handle.createWritable();
+  await w.write(bytes); await w.close();
+  return { kind: "picker", name, handle };
+}
+
 async function save() {
   if (busy) return;
   if (!doc) { alert("先に PDF を開いてください。"); return; }
   if (!totalRects() && !hasCorrections() &&
       !confirm("黒塗り範囲が指定されていません。\nこのまま黒塗りなしの PDF を保存しますか？")) return;
   const base = originalName.replace(/\.pdf$/i, "");
-  let name = "redact_" + base + ".pdf";
-  if (!confirm(`黒塗りを適用した PDF を保存しますか？\n\n${name}\n（元のファイルとは別の名前で保存してください。メタデータも削除されます）`)) return;
+  const blackName = "redact_" + base + ".pdf";
+  const reviewName = "redact_" + base + "_check.pdf";
+  const dual = totalRects() > 0;
+  const msg = dual
+    ? `2つの PDF を保存しますか？\n\n黒塗り（提出用）: ${blackName}\n確認用（黄色マーカー）: ${reviewName}\n\n確認用は下の文字や画像が透けて見え、データも残っています。\n全ページに「確認用」の透かしが入りますが、起案・内部確認だけに使い、外部には出さないでください。\n（元のファイルとは別の名前で保存してください。メタデータも削除されます）`
+    : `黒塗りを適用した PDF を保存しますか？\n\n${blackName}\n（元のファイルとは別の名前で保存してください。メタデータも削除されます）`;
+  if (!confirm(msg)) return;
   busy = true; setStatus("黒塗りを適用中…"); await tick();
   try {
     // 保存ダイアログは、選ばれた既存ファイルをその場で空にする仕様。
-    // 処理に失敗して空のまま残さないよう、先に中身を作り切る。
-    const bytes = makeRedactedBytes();
-    let handle = null;
-    if (window.showSaveFilePicker) {
-      try {
-        const opts = {
-          suggestedName: name,
-          types: [{ description: "PDFファイル",
-                    accept: { "application/pdf": [".pdf"] } }],
-        };
-        // 元PDFのハンドルがあれば、そのフォルダから開く
-        if (originalHandle) opts.startIn = originalHandle;
-        handle = await window.showSaveFilePicker(opts);
-        name = handle.name;
-      } catch (e) {
-        if (e && e.name === "AbortError") { setStatus(""); return; }
-        handle = null; // 使えなければダウンロードへ
-      }
-    }
-    if (handle && originalHandle && handle.isSameEntry &&
-        await handle.isSameEntry(originalHandle)) {
-      // 元ファイル自体が選ばれた。ダイアログで空にされているので、
-      // 読み込んだ元の内容を書き戻してから断る。
-      const w = await handle.createWritable();
-      await w.write(originalBytes); await w.close();
+    // 処理に失敗して空のまま残さないよう、先に2つとも中身を作り切る。
+    const blackBytes = makeRedactedBytes();
+    const reviewBytes = dual ? makeReviewBytes(await buildWatermarks()) : null;
+    setStatus("保存中…"); await tick();
+    const r1 = await saveOne(blackName, blackBytes,
+      [{ handle: originalHandle, restore: originalBytes, what: "元のファイル" }]);
+    if (r1.kind === "abort") { setStatus(""); return; }
+    if (r1.kind === "forbidden") {
       alert("元のファイルには上書きできません。\n元の内容はそのまま戻しました。別の名前で保存してください。");
       setStatus("");
       return;
     }
-    setStatus("保存中…"); await tick();
-    if (handle) {
-      const w = await handle.createWritable();
-      await w.write(bytes); await w.close();
-    } else {
-      const url = URL.createObjectURL(
-        new Blob([bytes], { type: "application/pdf" }));
-      const a = document.createElement("a");
-      a.href = url; a.download = name;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    if (!dual) { setStatus("保存しました: " + r1.name); return; }
+    const guards = [{ handle: originalHandle, restore: originalBytes, what: "元のファイル" }];
+    if (r1.handle) guards.push({ handle: r1.handle, restore: blackBytes, what: "黒塗り版" });
+    const r2 = await saveOne(reviewName, reviewBytes, guards);
+    if (r2.kind === "abort") {
+      setStatus("黒塗り版は保存しました: " + r1.name + "（確認用はキャンセルされました）");
+      return;
     }
-    setStatus("保存しました: " + name);
+    if (r2.kind === "forbidden") {
+      alert(`${r2.guard.what}と同じファイルが選ばれたので、確認用は保存しませんでした。\n選ばれたファイルの内容はそのまま戻しました。\n黒塗り版は保存済みです: ${r1.name}`);
+      setStatus("黒塗り版は保存しました: " + r1.name);
+      return;
+    }
+    setStatus(`保存しました: ${r1.name} / ${r2.name}`);
   } catch (e) {
     alert("黒塗り処理に失敗しました: " + (e && e.message ? e.message : e));
     setStatus("");
@@ -801,7 +979,7 @@ setStatus("");
 
 // 自動テスト用（UIと同じ処理経路を呼ぶためだけの入口。通信はしない）
 window.__redactTest = {
-  loadFile, save, drawPage, pickPdf,
+  loadFile, save, drawPage, pickPdf, makeReviewBytes, makeRedactedBytes,
   hasOriginalHandle: () => !!originalHandle,
   state: () => ({
     loaded: !!doc, pageIndex,

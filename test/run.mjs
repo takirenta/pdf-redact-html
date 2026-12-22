@@ -90,12 +90,13 @@ dialogs.length = 0;
 // showSaveFilePicker の受け口だけ差し替えて書き込み内容を受け取る
 async function installSavePicker() {
   await page.evaluate(() => {
-    window.__saved = null;
+    window.__saved = null; window.__savedAll = [];
     window.showSaveFilePicker = async (opts) => ({
       name: opts.suggestedName,
       createWritable: async () => ({
-        write: async (b) => { window.__saved =
-          { name: opts.suggestedName, bytes: [...b] }; },
+        write: async (b) => { const s =
+          { name: opts.suggestedName, bytes: [...b] };
+          window.__saved = s; window.__savedAll.push(s); },
         close: async () => {},
       }),
     });
@@ -103,18 +104,32 @@ async function installSavePicker() {
 }
 await installSavePicker();
 await page.click("#save");
-await page.waitForFunction(() => window.__saved);
-const saved = await page.evaluate(() => window.__saved);
+await page.waitForFunction(() => window.__savedAll && window.__savedAll.length === 2);
+const savedAll = await page.evaluate(() => window.__savedAll);
+const saved = savedAll[0];
 check("保存前確認あり", dialogs.some((m) => m.includes("保存しますか")));
 check("別名で保存", saved.name === "redact_sample.pdf", saved.name);
+check("確認用も保存", savedAll[1].name === "redact_sample_check.pdf", savedAll[1].name);
 writeFileSync(`${work}/redacted.pdf`, Buffer.from(saved.bytes));
-// 保存ダイアログが無い環境向けのダウンロード経路も確認
+writeFileSync(`${work}/review.pdf`, Buffer.from(savedAll[1].bytes));
+// 保存ダイアログが無い環境向けのダウンロード経路も確認（2ファイル出る）
 await page.evaluate(() => { window.showSaveFilePicker = undefined; });
-const [download] = await Promise.all([
-  page.waitForEvent("download", { timeout: 30000 }),
-  page.click("#save"),
-]);
-await download.saveAs(`${work}/redacted-download.pdf`);
+const dlGot = [];
+page.on("download", (dl) => dlGot.push(dl));
+await page.click("#save");
+for (let i = 0; i < 100 && dlGot.length < 2; i++)
+  await page.waitForTimeout(100);
+const dlNames = [];
+for (const dl of dlGot) {
+  const n = dl.suggestedFilename();
+  dlNames.push(n);
+  if (n === "redact_sample.pdf")
+    await dl.saveAs(`${work}/redacted-download.pdf`);
+  else await dl.saveAs(`${work}/review-download.pdf`);
+}
+check("ダウンロード経路でも2ファイル出る",
+  dlNames.includes("redact_sample.pdf") && dlNames.includes("redact_sample_check.pdf"),
+  dlNames.join(","));
 check("ダウンロード経路でもPDFが出る",
   readFileSync(`${work}/redacted-download.pdf`).subarray(0, 5).toString() === "%PDF-");
 
@@ -140,8 +155,8 @@ for (const [name, rect] of cases) {
   check(`${name}: UIで矩形指定`, (await state()).rects.length === 1);
   await installSavePicker();
   await page.click("#save");
-  await page.waitForFunction(() => window.__saved);
-  const out = await page.evaluate(() => window.__saved);
+  await page.waitForFunction(() => window.__savedAll && window.__savedAll.length === 2);
+  const out = await page.evaluate(() => window.__savedAll[0]);
   writeFileSync(`${work}/${name}-redacted.pdf`, Buffer.from(out.bytes));
   check(`${name}: 元ファイル不変`, hash(`${work}/${name}.pdf`) === caseHashes.get(name));
 }
@@ -185,8 +200,9 @@ await dragPdfRect([40, 140, 555, 200]);
 await page.evaluate(() => {
   window.__saved = null; window.__saveOpts = null;
   window.showSaveFilePicker = async (opts) => {
-    window.__saveOpts = { suggestedName: opts.suggestedName,
-      startInIsOriginal: opts.startIn === window.__origHandle };
+    if (!window.__saveOpts)
+      window.__saveOpts = { suggestedName: opts.suggestedName,
+        startInIsOriginal: opts.startIn === window.__origHandle };
     return { name: opts.suggestedName, isSameEntry: async () => false,
       createWritable: async () => ({
         write: async (b) => { window.__saved = [...b]; },
